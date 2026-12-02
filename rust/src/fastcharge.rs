@@ -4,6 +4,8 @@
 //   >= 15 W -> VOOC      (VOOC,  id 1 — 15W AFC / QC / 9V PD Fast Charging)
 //   <  15 W -> UNKNOWN   (id 0 — standard 5V USB / TA)
 
+use std::time::Instant;
+
 use crate::constants::{self, a52s, ChargeTechnology, K_READ_ERROR};
 use crate::nodes;
 
@@ -52,7 +54,10 @@ pub struct FastChargeDetector {
     hv_charger_status: String,
     direct_charging_status: String,
     charging_type: String,
+    check_oplus_driver: bool,
+    has_fixture_override: bool,
     state: FastChargeState,
+    last_refresh: Option<Instant>,
 }
 
 fn env_or(env: &str, fallback: &str) -> String {
@@ -92,21 +97,34 @@ impl Default for FastChargeDetector {
 
 impl FastChargeDetector {
     pub fn new() -> Self {
+        let oplus_charge_technology = env_or(
+            "OPLUS_CHARGER_TECH_NODE",
+            "/sys/class/oplus_chg/battery/charge_technology",
+        );
+        let power_supply_charge_technology =
+            "/sys/class/power_supply/battery/charge_technology".to_string();
+        let pump_express = env_opt("OPLUS_CHARGER_PUMP_NODE");
+        let adapter_capacity = env_opt("OPLUS_CHARGER_CAPACITY_NODE");
+        let check_oplus_driver = env_opt("OPLUS_CHARGER_TECH_NODE").is_some()
+            || nodes::node_exists(&oplus_charge_technology)
+            || nodes::node_exists(&power_supply_charge_technology);
+        let has_fixture_override = adapter_capacity.is_some()
+            || pump_express.is_some()
+            || env_opt("OPLUS_CHARGER_HV_STATUS_NODE").is_some()
+            || env_opt("OPLUS_CHARGER_DC_STATUS_NODE").is_some()
+            || env_opt("OPLUS_CHARGER_CHG_TYPE_NODE").is_some();
+
         Self {
-            oplus_charge_technology: env_or(
-                "OPLUS_CHARGER_TECH_NODE",
-                "/sys/class/oplus_chg/battery/charge_technology",
-            ),
+            oplus_charge_technology,
             oplus_fast_charge: env_or(
                 "OPLUS_CHARGER_FAST_NODE",
                 "/sys/class/oplus_chg/battery/fast_charge",
             ),
             oplus_ppschg_power: "/sys/class/oplus_chg/battery/ppschg_power".to_string(),
-            power_supply_charge_technology:
-                "/sys/class/power_supply/battery/charge_technology".to_string(),
+            power_supply_charge_technology,
             power_supply_fast_charge: "/sys/class/power_supply/battery/fast_charge".to_string(),
-            pump_express: env_opt("OPLUS_CHARGER_PUMP_NODE"),
-            adapter_capacity: env_opt("OPLUS_CHARGER_CAPACITY_NODE"),
+            pump_express,
+            adapter_capacity,
             hv_charger_status: env_or(
                 "OPLUS_CHARGER_HV_STATUS_NODE",
                 a52s::BATTERY_HV_CHARGER_STATUS,
@@ -116,7 +134,10 @@ impl FastChargeDetector {
                 a52s::BATTERY_DIRECT_CHARGING_STATUS,
             ),
             charging_type: env_or("OPLUS_CHARGER_CHG_TYPE_NODE", a52s::BATTERY_CHARGING_TYPE),
+            check_oplus_driver,
+            has_fixture_override,
             state: FastChargeState::default(),
+            last_refresh: None,
         }
         .tap_refresh()
     }
@@ -190,31 +211,29 @@ impl FastChargeDetector {
             return state;
         }
 
+        // Short-circuit silent direct_charging_status first, then hv_charger_status,
+        // and only read charging_type when neither already classified fast charge.
         let dc_status = read_int_node(&self.direct_charging_status).unwrap_or(0);
-        let hv_status = read_int_node(&self.hv_charger_status).unwrap_or(0);
-        let chg_type = read_string_node(&self.charging_type)
-            .or_else(|| read_string_node(a52s::BATTERY_CHG_TYPE))
-            .unwrap_or_default();
-
-        let (watts, pump) = if dc_status > 0 || hv_status >= 2 || is_samsung_super_fast_type(&chg_type)
-        {
-            let dc_vbus = read_int_node(a52s::BATTERY_DC_VBUS).unwrap_or(0) as i64;
-            let dc_iin = read_int_node(a52s::BATTERY_DIRECT_CHARGING_IIN).unwrap_or(0) as i64;
-            let measured = if dc_vbus > 0 && dc_iin > 0 {
-                ((dc_vbus * dc_iin) / 1_000_000) as i32
-            } else {
-                0
-            };
-            (
-                measured
-                    .max(constants::K_SUPER_VOOC_WATTS)
-                    .clamp(constants::K_SUPER_VOOC_WATTS, constants::K_DEVICE_MAX_WATTS),
-                true,
-            )
-        } else if hv_status == 1 || is_samsung_hv_fast_type(&chg_type) {
-            (constants::K_FAST_CHARGE_WATTS, false)
+        let (watts, pump) = if dc_status > 0 {
+            (constants::K_SUPER_VOOC_WATTS, true)
         } else {
-            (0, false)
+            let hv_status = read_int_node(&self.hv_charger_status).unwrap_or(0);
+            if hv_status >= 2 {
+                (constants::K_SUPER_VOOC_WATTS, true)
+            } else if hv_status == 1 {
+                (constants::K_FAST_CHARGE_WATTS, false)
+            } else {
+                let chg_type = read_string_node(&self.charging_type)
+                    .or_else(|| read_string_node(a52s::BATTERY_CHG_TYPE))
+                    .unwrap_or_default();
+                if is_samsung_super_fast_type(&chg_type) {
+                    (constants::K_SUPER_VOOC_WATTS, true)
+                } else if is_samsung_hv_fast_type(&chg_type) {
+                    (constants::K_FAST_CHARGE_WATTS, false)
+                } else {
+                    (0, false)
+                }
+            }
         };
 
         state.pump_engaged = pump;
@@ -229,11 +248,30 @@ impl FastChargeDetector {
     }
 
     pub fn refresh(&mut self) {
-        let next = self
-            .read_oplus_driver()
-            .or_else(|| self.read_fixture_watts())
-            .unwrap_or_else(|| self.read_samsung_charger());
+        let next = if self.check_oplus_driver {
+            self.read_oplus_driver()
+        } else {
+            None
+        }
+        .or_else(|| self.read_fixture_watts())
+        .unwrap_or_else(|| self.read_samsung_charger());
         self.state = next;
+        self.last_refresh = Some(Instant::now());
+    }
+
+    pub fn refresh_if_stale(&mut self, max_age_ms: u64) {
+        if self.has_fixture_override || self.check_oplus_driver || max_age_ms == 0 {
+            self.refresh();
+            return;
+        }
+        if self.state.valid {
+            if let Some(last) = self.last_refresh {
+                if (last.elapsed().as_millis() as u64) < max_age_ms {
+                    return;
+                }
+            }
+        }
+        self.refresh();
     }
 
     pub fn get_fast_charge(&self) -> i32 {

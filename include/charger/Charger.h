@@ -15,7 +15,6 @@
 
 #include "aidl/vendor/oplus/hardware/charger/BnCharger.h"
 #include "aidl/vendor/oplus/hardware/charger/testKitFeatureTestResult.h"
-#include "charger/ChgDetectionCheck.h"
 #include "charger/FastChargeDetector.h"
 
 namespace vendor {
@@ -28,11 +27,10 @@ public:
     Charger();
     ~Charger() override;
 
-    // Starts the uevent monitor and the detection threads.
+    // Starts the uevent monitor thread.
     void start();
 
     FastChargeDetector& fastCharge() { return *mFastCharge; }
-    ChgDetectionCheck& detection() { return *mDetection; }
 
     // ---- AIDL surface -------------------------------------------------
     // Declarations follow the interface declaration order, which is the
@@ -175,12 +173,13 @@ public:
 
 private:
     std::unique_ptr<FastChargeDetector> mFastCharge;
-    std::unique_ptr<ChgDetectionCheck> mDetection;
     std::atomic<bool> mRunning{false};
     pthread_t mMonitorThread = 0;
+    int mWakeFd = -1;
 
     static void* monitorThreadFunc(void* arg);
     void runMonitorLoop();
+    void wakeMonitor();
 };
 
 }  // namespace charger

@@ -86,8 +86,6 @@ echo "== compiling v12_local_probe (ARM64 in-process V12 + live A52s probe) =="
     "$HERE/v12_local_probe.cpp" \
     "$ROOT/src/Charger.cpp" \
     "$ROOT/src/ChargerManual.cpp" \
-    "$ROOT/src/ChgDetectionCheck.cpp" \
-    "$ROOT/src/NodeControl.cpp" \
     "$ROOT/src/FastChargeDetector.cpp" \
     "$ROOT/src/BypassPolicy.cpp" \
     "$GEN/vendor/oplus/hardware/charger/ICharger.cpp" \

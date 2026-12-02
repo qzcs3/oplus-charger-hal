@@ -197,7 +197,9 @@ int readA52sCycleCount() {
 
 ::ndk::ScopedAStatus Charger::getAcType(int* _out) {
     std::string t = readNodeStr(a52s::kBatteryChargingType, a52s::kBatteryChgType);
-    if (t == "USB" || t == "USB_CDP") {
+    if (t == "HV_ERR") {
+        *_out = 0;
+    } else if (t == "USB" || t == "USB_CDP") {
         *_out = 1;
     } else if (t == "TA" || t == "AFC" || t == "QC20" || t == "QC30" ||
                t.find("PD") == 0 || t.find("HV_") == 0) {
@@ -225,7 +227,7 @@ int readA52sCycleCount() {
 
 ::ndk::ScopedAStatus Charger::getBattPPSChgPower(int* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
         *_out = mFastCharge->getPowerWatts();
     } else {
         *_out = 0;
@@ -497,7 +499,9 @@ int readA52sCycleCount() {
 
 ::ndk::ScopedAStatus Charger::getUsbPrimalType(int* _out) {
     std::string t = readNodeStr(a52s::kBatteryChargingType, a52s::kBatteryChgType);
-    if (t == "USB") {
+    if (t == "HV_ERR") {
+        *_out = 0;
+    } else if (t == "USB") {
         *_out = 1;
     } else if (t == "USB_CDP") {
         *_out = 2;

@@ -197,3 +197,33 @@ fn readable_node_probe_succeeds_and_a52s_logical_probe_reports_absence_on_host()
     let (_, missing) = samsung_a52s::probe_all();
     assert!(missing.contains(&"batt_slate_mode") || samsung_a52s::probe("batt_slate_mode").is_some());
 }
+
+#[test]
+fn active_bypass_policy_returns_to_idle_when_disabled() {
+    let c = Charger::new();
+    assert!(!c.has_active_bypass_policy());
+
+    // Enabling 80% charge limit activates polling; disabling it returns to idle.
+    c.txn_setChgConfig(14, "2++1+80", 1);
+    assert!(c.has_active_bypass_policy());
+    c.txn_setChgConfig(14, "2++0+80", 1);
+    assert!(
+        !c.has_active_bypass_policy(),
+        "disabling 80% limit (up_limit_enabled=0) must return monitor to idle"
+    );
+
+    // Enabling GameSpace bypass activates polling; disabling it returns to idle.
+    c.txn_setChgConfig(25, "1+switch=1", 1);
+    assert!(c.has_active_bypass_policy());
+    c.txn_setChgConfig(25, "1+switch=0", 1);
+    assert!(
+        !c.has_active_bypass_policy(),
+        "disabling GameSpace bypass (game_switch=0) must return monitor to idle"
+    );
+
+    // MMI disable activates polling; MMI enable returns to idle.
+    c.txn_setPsyMmiChgEn("0");
+    assert!(c.has_active_bypass_policy());
+    c.txn_setPsyMmiChgEn("1");
+    assert!(!c.has_active_bypass_policy());
+}

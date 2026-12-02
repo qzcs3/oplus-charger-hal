@@ -9,10 +9,9 @@ mod accessors;
 mod bridge;
 use crate::bypass::{self, BypassInputs};
 use crate::constants::{self, a52s};
-use crate::decimal::DecimalState;
-use crate::detection::ChgDetectionCheck;
 use crate::fastcharge::FastChargeDetector;
 use crate::json_config::{self, ChgFuncFlag, UpdateInputs};
+use crate::monitor::libc;
 use crate::nodes;
 use crate::props;
 use crate::testkit::KernelTest;
@@ -46,11 +45,19 @@ static OTG_SWITCH_STATE: AtomicI32 = AtomicI32::new(0);
 pub struct Charger {
     pub(crate) state: Mutex<ChargerState>,
     fast_charge: Mutex<FastChargeDetector>,
-    #[allow(dead_code)]
-    detection: Mutex<ChgDetectionCheck>,
-    #[allow(dead_code)]
-    decimal: Mutex<DecimalState>,
     running: std::sync::atomic::AtomicBool,
+    wake_fd: i32,
+}
+
+impl Drop for Charger {
+    fn drop(&mut self) {
+        if self.wake_fd >= 0 {
+            unsafe {
+                libc::close(self.wake_fd);
+            }
+            self.wake_fd = -1;
+        }
+    }
 }
 
 impl Default for Charger {
@@ -61,12 +68,12 @@ impl Default for Charger {
 
 impl Charger {
     pub fn new() -> Self {
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         Self {
             state: Mutex::new(ChargerState::default()),
             fast_charge: Mutex::new(FastChargeDetector::new()),
-            detection: Mutex::new(ChgDetectionCheck::new()),
-            decimal: Mutex::new(DecimalState::new()),
             running: std::sync::atomic::AtomicBool::new(false),
+            wake_fd,
         }
     }
 
@@ -76,6 +83,26 @@ impl Charger {
 
     pub fn set_running(&self, v: bool) {
         self.running.store(v, Ordering::Relaxed);
+        if !v {
+            self.wake_monitor();
+        }
+    }
+
+    pub(crate) fn wake_fd(&self) -> i32 {
+        self.wake_fd
+    }
+
+    pub(crate) fn wake_monitor(&self) {
+        if self.wake_fd >= 0 {
+            let one: u64 = 1;
+            unsafe {
+                libc::write(
+                    self.wake_fd,
+                    (&one as *const u64) as *const libc::c_void,
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
     }
 
     pub(crate) fn lock_state(&self) -> std::sync::MutexGuard<'_, ChargerState> {
@@ -132,6 +159,12 @@ impl Charger {
     fn fast_charge_refresh(&self) {
         if let Ok(mut fc) = self.fast_charge.lock() {
             fc.refresh();
+        }
+    }
+
+    fn fast_charge_refresh_if_stale(&self) {
+        if let Ok(mut fc) = self.fast_charge.lock() {
+            fc.refresh_if_stale(250);
         }
     }
 
@@ -192,6 +225,13 @@ impl Charger {
         (sec + 59) / 60
     }
 
+    pub(crate) fn has_active_bypass_policy(&self) -> bool {
+        let st = self.lock_state();
+        st.bypass.game_switch == 1
+            || st.bypass.up_limit_enabled == 1
+            || st.mmi_charging_disabled != 0
+    }
+
     pub(crate) fn apply_bypass_policy(&self, force: bool) -> i32 {
         let any_request;
         let value;
@@ -222,7 +262,7 @@ impl Charger {
         if game_active && nodes::clamp0(Self::read_int_path(a52s::BATTERY_DIRECT_CHARGING_STATUS)) > 0
         {
             Self::write_string_path(&Self::passthrough_node_path(), "1");
-        } else if value == 0 {
+        } else {
             let pt_path = Self::passthrough_node_path();
             let current_pt = Self::read_int_path(&pt_path);
             if force || (!nodes::is_error(current_pt) && current_pt != 0) {
@@ -251,22 +291,22 @@ impl Charger {
 
 impl Charger {
     pub(crate) fn txn_getFastCharge(&self) -> i32 {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         self.fast_charge_fast()
     }
 
     pub(crate) fn txn_getPsyFastChgType(&self) -> i32 {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         self.fast_charge_type() as i32
     }
 
     pub(crate) fn txn_getPsyChargeTech(&self) -> i32 {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         self.external_charge_technology()
     }
 
     pub(crate) fn txn_getBattVoocChgIng(&self) -> i32 {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         i32::from(self.fast_charge_type() == constants::ChargeTechnology::Svooc)
     }
 
@@ -316,7 +356,7 @@ impl Charger {
     pub(crate) fn txn_notifyScreenStatus(&self, a0: i32) -> i32 {
         self.lock_state().screen_status = a0;
         if a0 == 1 {
-            self.fast_charge_refresh();
+            self.fast_charge_refresh_if_stale();
         }
         0
     }
@@ -357,7 +397,6 @@ impl Charger {
     }
 
     pub(crate) fn txn_healthd_update_ui_soc_decimal(&self) -> String {
-        self.fast_charge_refresh();
         let mut capacity = Self::read_int_path(a52s::BATTERY_CAPACITY);
         if capacity < 0 || capacity > 100 || nodes::is_error(capacity) {
             capacity = 50;
@@ -459,18 +498,29 @@ impl Charger {
         a2: i32,
         interface_version: i32,
     ) -> String {
-        self.fast_charge_refresh();
         match ChgFuncFlag::from_wire(a0) {
-            ChgFuncFlag::GET_CHARGER_INFO | ChgFuncFlag::GET_UPDATE => self.build_update_json(),
+            ChgFuncFlag::GET_CHARGER_INFO | ChgFuncFlag::GET_UPDATE => {
+                self.fast_charge_refresh_if_stale();
+                self.build_update_json()
+            }
             ChgFuncFlag::GET_HANDSHAKE => {
                 json_config::handshake_response(a1, a2, interface_version).to_string()
             }
-            ChgFuncFlag::GET_UI_CHG_ICON_TYPE => self.external_charge_technology().to_string(),
+            ChgFuncFlag::GET_UI_CHG_ICON_TYPE => {
+                self.fast_charge_refresh_if_stale();
+                self.external_charge_technology().to_string()
+            }
             ChgFuncFlag::GET_UI_POWER_VALUE
             | ChgFuncFlag::GET_ADAPTER_POWER_VALUE
-            | ChgFuncFlag::GET_CPA_POWER_VALUE => self.fast_charge_watts().to_string(),
+            | ChgFuncFlag::GET_CPA_POWER_VALUE => {
+                self.fast_charge_refresh_if_stale();
+                self.fast_charge_watts().to_string()
+            }
             ChgFuncFlag::GET_DEVICE_POWER_VALUE => constants::K_DEVICE_MAX_WATTS.to_string(),
-            ChgFuncFlag::IS_SUPPORT_SINGLE_HYPER_SPEED => self.fast_charge_fast().to_string(),
+            ChgFuncFlag::IS_SUPPORT_SINGLE_HYPER_SPEED => {
+                self.fast_charge_refresh_if_stale();
+                self.fast_charge_fast().to_string()
+            }
             ChgFuncFlag::GET_BATT_UI_CYCLE_COUNT => self.getPsyBatteryCC().max(0).to_string(),
             ChgFuncFlag::GET_BATTERY_TYPE => {
                 let t = Self::read_string_path(a52s::BATTERY_TECHNOLOGY);
@@ -503,6 +553,7 @@ impl Charger {
                         st.bypass.game_target_percent = target;
                     }
                     self.apply_bypass_policy(true);
+                    self.wake_monitor();
                 }
             }
             5 | 14 => {
@@ -519,6 +570,7 @@ impl Charger {
                     }
                 }
                 self.apply_bypass_policy(false);
+                self.wake_monitor();
             }
             _ => {}
         }
@@ -624,7 +676,7 @@ impl Charger {
     // --- diagnostic dumps -------------------------------------------------
 
     pub(crate) fn txn_queryChargeInfo(&self) -> String {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         let mut out = String::new();
         let pps_ing = self.getBattPPSChgIng();
         let watts = self.fast_charge_watts();
@@ -703,7 +755,7 @@ impl Charger {
     }
 
     pub(crate) fn txn_getBattPPSChgPower(&self) -> i32 {
-        self.fast_charge_refresh();
+        self.fast_charge_refresh_if_stale();
         self.fast_charge_watts()
     }
 
@@ -756,6 +808,7 @@ impl Charger {
         };
         self.lock_state().mmi_charging_disabled = i32::from(enable == 0);
         self.apply_bypass_policy(true);
+        self.wake_monitor();
         0
     }
 

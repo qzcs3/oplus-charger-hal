@@ -15,6 +15,7 @@
 //       otherwise (USB/TA/discharging)                        -> 0 W UNKNOWN
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -61,8 +62,13 @@ public:
     FastChargeDetector();
     explicit FastChargeDetector(const FastChargeNodes& nodes);
 
-    // Re-read every source and update the cached state.
+    // Re-read every source and update the cached state unconditionally.
     void refresh();
+
+    // Coalesced refresh for bursty Binder RPC callers: skips sysfs reads if a
+    // valid sample was collected less than maxAgeMs ago (always refreshes when
+    // fixture overrides are active).
+    void refreshIfStale(int maxAgeMs = 250);
 
     // Cached accessors - these are what the AIDL getters return.
     int getFastCharge() const;
@@ -95,15 +101,16 @@ private:
     std::string mHvChargerStatus;
     std::string mDirectChargingStatus;
     std::string mChargingType;
-    std::string mDcVbus;
-    std::string mDirectChargingIin;
     std::string mAcOnline;
     std::string mUsbOnline;
     std::string mWirelessOnline;
     std::string mBatteryStatus;
+    bool mCheckOplusDriver = false;
+    bool mHasFixtureOverride = false;
 
     mutable std::mutex mLock;
     FastChargeState mState;
+    std::chrono::steady_clock::time_point mLastRefresh{};
 };
 
 }  // namespace charger

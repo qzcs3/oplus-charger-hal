@@ -35,6 +35,7 @@ impl Charger {
     pub fn getAcType(&self) -> i32 {
         let t = read_node_str(a52s::BATTERY_CHARGING_TYPE, Some(a52s::BATTERY_CHG_TYPE));
         match t.as_str() {
+            "HV_ERR" => 0,
             "USB" | "USB_CDP" => 1,
             "TA" | "AFC" | "QC20" | "QC30" => 2,
             s if s.starts_with("PD") || s.starts_with("HV_") => 2,
@@ -228,6 +229,7 @@ impl Charger {
     pub fn getUsbPrimalType(&self) -> i32 {
         let t = read_node_str(a52s::BATTERY_CHARGING_TYPE, Some(a52s::BATTERY_CHG_TYPE));
         match t.as_str() {
+            "HV_ERR" => 0,
             "USB" => 1,
             "USB_CDP" => 2,
             "TA" => 3,

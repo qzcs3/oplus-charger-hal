@@ -137,9 +137,7 @@ OWN_SOURCES=(
     "$ROOT/src/BypassPolicy.cpp"
     "$ROOT/src/Charger.cpp"
     "$ROOT/src/ChargerManual.cpp"
-    "$ROOT/src/ChgDetectionCheck.cpp"
     "$ROOT/src/FastChargeDetector.cpp"
-    "$ROOT/src/NodeControl.cpp"
     "$ROOT/src/service.cpp"
 )
 GEN_SOURCES=()

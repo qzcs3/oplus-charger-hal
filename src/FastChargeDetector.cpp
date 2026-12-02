@@ -158,13 +158,35 @@ FastChargeDetector::FastChargeDetector(const FastChargeNodes& nodes) {
             a52s::kBatteryDirectChargingStatus);
     mChargingType = nodePathOrDefault(
             nodes.chargingType, "OPLUS_CHARGER_CHG_TYPE_NODE", a52s::kBatteryChargingType);
-    mDcVbus = nodePathOrDefault(nodes.dcVbus, nullptr, a52s::kBatteryDcVbus);
-    mDirectChargingIin = nodePathOrDefault(
-            nodes.directChargingIin, nullptr, a52s::kBatteryDirectChargingIin);
     mAcOnline = nodePathOrDefault(nodes.acOnline, nullptr, a52s::kAcOnline);
     mUsbOnline = nodePathOrDefault(nodes.usbOnline, nullptr, a52s::kUsbOnline);
     mWirelessOnline = nodePathOrDefault(nodes.wirelessOnline, nullptr, a52s::kWirelessOnline);
     mBatteryStatus = nodePathOrDefault(nodes.batteryStatus, nullptr, a52s::kBatteryStatus);
+
+    // Only probe OPlus driver nodes on subsequent refreshes if explicitly
+    // overridden (fixture tests) or present at startup; avoids 2 wasted ENOENT
+    // open() syscalls per refresh on Samsung A52s.
+    mCheckOplusDriver = (nodes.oplusChargeTechnology != nullptr &&
+                         nodes.oplusChargeTechnology[0] != '\0') ||
+                        (std::getenv("OPLUS_CHARGER_TECH_NODE") != nullptr &&
+                         std::getenv("OPLUS_CHARGER_TECH_NODE")[0] != '\0') ||
+                        (access(mOplusChargeTechnology.c_str(), F_OK) == 0) ||
+                        (access(mPowerSupplyChargeTechnology.c_str(), F_OK) == 0);
+
+    // Track whether any fixture/env node override is active so refreshIfStale()
+    // never serves stale cached values to tests modifying fixture files rapidly.
+    mHasFixtureOverride =
+            !mAdapterCapacity.empty() || !mPumpExpress.empty() ||
+            (nodes.hvChargerStatus != nullptr && nodes.hvChargerStatus[0] != '\0') ||
+            (nodes.directChargingStatus != nullptr && nodes.directChargingStatus[0] != '\0') ||
+            (nodes.chargingType != nullptr && nodes.chargingType[0] != '\0') ||
+            (nodes.acOnline != nullptr && nodes.acOnline[0] != '\0') ||
+            (nodes.usbOnline != nullptr && nodes.usbOnline[0] != '\0') ||
+            (nodes.wirelessOnline != nullptr && nodes.wirelessOnline[0] != '\0') ||
+            (nodes.batteryStatus != nullptr && nodes.batteryStatus[0] != '\0') ||
+            !envOrEmpty("OPLUS_CHARGER_HV_STATUS_NODE").empty() ||
+            !envOrEmpty("OPLUS_CHARGER_DC_STATUS_NODE").empty() ||
+            !envOrEmpty("OPLUS_CHARGER_CHG_TYPE_NODE").empty();
     refresh();
 }
 
@@ -275,36 +297,44 @@ bool FastChargeDetector::readSamsungCharger(FastChargeState* state) const {
         return true;
     }
 
+    // Short-circuit silent direct_charging_status first, then hv_charger_status,
+    // and only read charging_type when neither already classified fast charge.
+    // Samsung's sec_battery driver emits pr_info("sec_bat_show_attrs ...") on
+    // every read of hv_charger_status and charging_type, so avoiding redundant
+    // reads cuts kernel dmesg noise during 15W/25W fast charging.
     int dcStatus = 0;
-    int hvStatus = 0;
     readIntNode(mDirectChargingStatus.c_str(), &dcStatus);
-    readIntNode(mHvChargerStatus.c_str(), &hvStatus);
-
-    std::string chgType;
-    if (!readStringNode(mChargingType.c_str(), &chgType)) {
-        readStringNode(a52s::kBatteryChgType, &chgType);
-    }
 
     int watts = 0;
     bool pump = (dcStatus > 0);
-    if (dcStatus > 0 || hvStatus >= 2 || isSamsungSuperFastType(chgType)) {
+    if (dcStatus > 0) {
         // Samsung A52s 25W Super Fast Charging (PCA9468 PPS direct charger).
-        int dcVbusMv = 0;
-        int dcIinMa = 0;
-        int measuredW = 0;
-        if (readIntNode(mDcVbus.c_str(), &dcVbusMv) &&
-            readIntNode(mDirectChargingIin.c_str(), &dcIinMa) &&
-            dcVbusMv > 0 && dcIinMa > 0) {
-            measuredW = static_cast<int>((static_cast<int64_t>(dcVbusMv) * dcIinMa) / 1000000LL);
-        }
-        watts = std::clamp(std::max(measuredW, kSuperVoocWatts), kSuperVoocWatts, kDeviceMaxWatts);
+        watts = kSuperVoocWatts;
         pump = true;
-    } else if (hvStatus == 1 || isSamsungHvFastType(chgType)) {
-        // Samsung A52s 15W Adaptive Fast Charging (AFC / QC / 9V PD).
-        watts = kFastChargeWatts;
     } else {
-        // Standard 5V USB / 5V TA.
-        watts = 0;
+        int hvStatus = 0;
+        readIntNode(mHvChargerStatus.c_str(), &hvStatus);
+        if (hvStatus >= 2) {
+            watts = kSuperVoocWatts;
+            pump = true;
+        } else if (hvStatus == 1) {
+            // Samsung A52s 15W Adaptive Fast Charging (AFC / QC / 9V PD).
+            watts = kFastChargeWatts;
+        } else {
+            std::string chgType;
+            if (!readStringNode(mChargingType.c_str(), &chgType)) {
+                readStringNode(a52s::kBatteryChgType, &chgType);
+            }
+            if (isSamsungSuperFastType(chgType)) {
+                watts = kSuperVoocWatts;
+                pump = true;
+            } else if (isSamsungHvFastType(chgType)) {
+                watts = kFastChargeWatts;
+            } else {
+                // Standard 5V USB / 5V TA.
+                watts = 0;
+            }
+        }
     }
 
     state->pumpEngaged = pump;
@@ -321,7 +351,11 @@ bool FastChargeDetector::readSamsungCharger(FastChargeState* state) const {
 
 void FastChargeDetector::refresh() {
     FastChargeState next;
-    if (!readOplusDriver(&next)) {
+    bool handled = false;
+    if (mCheckOplusDriver) {
+        handled = readOplusDriver(&next);
+    }
+    if (!handled) {
         next = FastChargeState();
         if (!readFixtureWatts(&next)) {
             next = FastChargeState();
@@ -330,6 +364,25 @@ void FastChargeDetector::refresh() {
     }
     std::lock_guard<std::mutex> guard(mLock);
     mState = next;
+    mLastRefresh = std::chrono::steady_clock::now();
+}
+
+void FastChargeDetector::refreshIfStale(int maxAgeMs) {
+    if (mHasFixtureOverride || mCheckOplusDriver || maxAgeMs <= 0) {
+        refresh();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        if (mState.valid) {
+            auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - mLastRefresh);
+            if (age.count() < maxAgeMs) {
+                return;
+            }
+        }
+    }
+    refresh();
 }
 
 FastChargeState FastChargeDetector::state() const {

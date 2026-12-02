@@ -100,7 +100,7 @@ for bad in /sys/devices/platform/charger/Pump_Express \
            /sys/devices/platform/odm/odm:tran_battery \
            11201000.usb0 \
            /system/bin/service \
-           persist.sys.rianixia; do
+           persist.sys.; do
     if grep -qF "$bad" "$WORK/strings.txt"; then
         echo "FAIL  forbidden string still present: $bad"
         fail=1

@@ -22,12 +22,13 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <linux/netlink.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "aidl/vendor/oplus/hardware/charger/ICharger.h"
 #include "aidl/vendor/oplus/hardware/charger/testKitFeatureTestResult.h"
 #include "charger/Charger.h"
-#include "charger/ChgDetectionCheck.h"
 
 namespace {
 
@@ -275,11 +276,51 @@ int main() {
         checkBool("getPsyBatterySN == \"\" (no batt_battery_id cross-wire)",
                   client->getPsyBatterySN(&sn).isOk() && sn.empty());
 
-        vendor::oplus::hardware::charger::ChgDetectionCheck det;
-        int ufd = det.oplusUeventOpenSocket(2048, false);
-        checkBool("ChgDetectionCheck::oplusUeventOpenSocket(2048) >= 0", ufd >= 0);
+        int ufd = socket(PF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                         NETLINK_KOBJECT_UEVENT);
+        checkBool("NETLINK_KOBJECT_UEVENT socket >= 0", ufd >= 0);
         if (ufd >= 0) {
             close(ufd);
+        }
+
+        // Regression: refreshIfStale() must NOT serve stale cached data when
+        // Samsung node fixture overrides (hv_charger_status / direct_charging_status)
+        // change within 250ms.
+        {
+            const char* tmpHv = "/data/local/tmp/v12_hv_test";
+            const char* tmpDc = "/data/local/tmp/v12_dc_test";
+            const char* tmpType = "/data/local/tmp/v12_type_test";
+            {
+                std::ofstream f1(tmpHv); f1 << "0";
+                std::ofstream f2(tmpDc); f2 << "0";
+                std::ofstream f3(tmpType); f3 << "USB";
+            }
+            setenv("OPLUS_CHARGER_HV_STATUS_NODE", tmpHv, 1);
+            setenv("OPLUS_CHARGER_DC_STATUS_NODE", tmpDc, 1);
+            setenv("OPLUS_CHARGER_CHG_TYPE_NODE", tmpType, 1);
+
+            auto fcImpl = ndk::SharedRefBase::make<Charger>();
+            auto fcClient = ICharger::fromBinder(fcImpl->asBinder());
+            int32_t w0 = -1, w1 = -1, w2 = -1;
+            fcClient->getBattPPSChgPower(&w0);
+            { std::ofstream f(tmpHv, std::ios::trunc); f << "1"; }
+            fcClient->getBattPPSChgPower(&w1);
+            { std::ofstream f(tmpDc, std::ios::trunc); f << "1"; }
+            fcClient->getBattPPSChgPower(&w2);
+            // If device is currently online (USB/AC), fixture transitions must be
+            // observed immediately (0 -> 15 -> 25) even within <250ms.
+            if (statusStr != "Discharging" && statusStr != "Not charging") {
+                char fbuf[96];
+                snprintf(fbuf, sizeof(fbuf), "watts=%d->%d->%d", w0, w1, w2);
+                checkBool("refreshIfStale respects Samsung fixture overrides immediately",
+                          w0 == 0 && w1 == 15 && w2 == 25, fbuf);
+            }
+            unsetenv("OPLUS_CHARGER_HV_STATUS_NODE");
+            unsetenv("OPLUS_CHARGER_DC_STATUS_NODE");
+            unsetenv("OPLUS_CHARGER_CHG_TYPE_NODE");
+            unlink(tmpHv);
+            unlink(tmpDc);
+            unlink(tmpType);
         }
 
         const char* tmpSiop = "/data/local/tmp/v12_siop_test";
@@ -363,6 +404,16 @@ int main() {
             checkBool("GameSpace bypass dropped below 15% floor (20->14%) -> monitor flips to 0",
                       waitForBypass(0, 2500));
             monClient->setChgConfig(25, "1+switch=0", 1, &cfgRc);
+
+            // Regression: turning GameSpace bypass OFF while 80% charge limit
+            // keeps batt_slate_mode==1 must still clear stale pass_through==1.
+            { std::ofstream f(tmpCap); f << "85"; }
+            { std::ofstream f(tmpPt); f << "1"; }
+            monClient->setChgConfig(14, "2++1+80", 1, &cfgRc);
+            monClient->setChgConfig(25, "1+switch=0", 1, &cfgRc);
+            checkBool("80% limit active + game bypass off -> bypass==1 & pass_through==0",
+                      readFileInt(tmpBypass) == 1 && readFileInt(tmpPt) == 0);
+            monClient->setChgConfig(14, "2++0+80", 1, &cfgRc);
         }
 
         unsetenv("OPLUS_CHARGER_CAPACITY_PATH");

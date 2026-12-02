@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -24,7 +25,6 @@
 
 #include "charger/BypassPolicy.h"
 #include "charger/ChargerConstants.h"
-#include "charger/NodeControl.h"
 #include "debug_log.h"
 
 namespace vendor {
@@ -302,6 +302,12 @@ bool bypassChargeSupported() {
     return access(bypassNodePath(), F_OK) == 0;
 }
 
+bool hasActiveBypassPolicy() {
+    std::lock_guard<std::mutex> lock(state().mu);
+    const bypass::Inputs& in = state().bypass;
+    return in.gameSwitch == 1 || in.upLimitEnabled == 1 || state().mmiChargingDisabled != 0;
+}
+
 int applyBypassPolicy(bool force) {
     bool anyRequest = false;
     int value = 0;
@@ -329,10 +335,11 @@ int applyBypassPolicy(bool force) {
     }
 
     // On Samsung A52s with PCA9468 PPS direct charging active, also mirror
-    // GameSpace bypass into pass_through; always clear pass_through when off.
+    // GameSpace bypass into pass_through; clear pass_through whenever GameSpace
+    // bypass is not active (even if an 80% charge limit keeps batt_slate_mode=1).
     if (gameActive && clamp0(readIntPath(a52s::kBatteryDirectChargingStatus)) > 0) {
         writeStringPath(passThroughNodePath(), "1");
-    } else if (value == 0) {
+    } else {
         int currentPt = readIntPath(passThroughNodePath());
         if (force || (currentPt != kReadError && currentPt != kIoError && currentPt != 0)) {
             writeStringPath(passThroughNodePath(), "0");
@@ -349,21 +356,33 @@ int applyBypassPolicy(bool force) {
 
 Charger::Charger() {
     mFastCharge.reset(new FastChargeDetector());
-    mDetection.reset(new ChgDetectionCheck());
     mRunning.store(false);
     mMonitorThread = 0;
+    mWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 }
 
 Charger::~Charger() {
     if (mRunning.load()) {
         mRunning.store(false);
+        wakeMonitor();
         if (mMonitorThread != 0) {
             pthread_join(mMonitorThread, nullptr);
             mMonitorThread = 0;
         }
     }
-    mDetection.reset();
+    if (mWakeFd >= 0) {
+        close(mWakeFd);
+        mWakeFd = -1;
+    }
     mFastCharge.reset();
+}
+
+void Charger::wakeMonitor() {
+    if (mWakeFd >= 0) {
+        uint64_t one = 1;
+        ssize_t ignored = write(mWakeFd, &one, sizeof(one));
+        (void)ignored;
+    }
 }
 
 void* Charger::monitorThreadFunc(void* arg) {
@@ -373,12 +392,16 @@ void* Charger::monitorThreadFunc(void* arg) {
 }
 
 void Charger::runMonitorLoop() {
-    static constexpr int kActivePollMs = 500;
-    static constexpr int kIdlePollMs = 1500;
+    // Silent bypass/charge-limit poll cadence (only reads capacity & batt_slate_mode,
+    // which emit zero dmesg output) vs relaxed idle cadence (netlink uevents wake
+    // immediately on real power_supply changes).
+    static constexpr int kBypassPollMs = 1000;
+    static constexpr int kIdlePollMs = 5000;
+    static constexpr char kPowerSupplyTag[] = "SUBSYSTEM=power_supply";
 
-    int lastWatts = -1;
-    int lastOnline = -1;
-    std::string lastStatus;
+    int lastOnline = isPowerOnline() ? 1 : 0;
+    std::string lastStatus = readStringPath(a52s::kBatteryStatus);
+    int lastWatts = mFastCharge ? mFastCharge->getPowerWatts() : 0;
     int lastCapacity = -1;
     int lastBypassProp = isBypassPropEnabled() ? 1 : 0;
     int lastBypassNode = -1;
@@ -407,19 +430,54 @@ void Charger::runMonitorLoop() {
     }
 
     while (mRunning.load(std::memory_order_relaxed)) {
-        int pollTimeoutMs = (lastOnline == 1) ? kActivePollMs : kIdlePollMs;
+        const bool bypassActive = hasActiveBypassPolicy();
+        const int pollTimeoutMs = bypassActive ? kBypassPollMs : kIdlePollMs;
+        bool gotPowerSupplyUevent = false;
+
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int ueventIdx = -1;
+        int wakeIdx = -1;
         if (ueventFd >= 0) {
-            struct pollfd pfd;
-            pfd.fd = ueventFd;
-            pfd.events = POLLIN;
-            int ret = poll(&pfd, 1, pollTimeoutMs);
-            if (ret > 0 && (pfd.revents & POLLIN)) {
-                char buf[2048];
-                while (recv(ueventFd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+            ueventIdx = static_cast<int>(nfds);
+            pfds[nfds].fd = ueventFd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+        if (mWakeFd >= 0) {
+            wakeIdx = static_cast<int>(nfds);
+            pfds[nfds].fd = mWakeFd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+
+        if (nfds > 0) {
+            int ret = poll(pfds, nfds, pollTimeoutMs);
+            if (ret > 0) {
+                if (ueventIdx >= 0 && (pfds[ueventIdx].revents & POLLIN)) {
+                    char buf[2048];
+                    ssize_t n = 0;
+                    while ((n = recv(ueventFd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+                        if (memmem(buf, static_cast<size_t>(n),
+                                   kPowerSupplyTag, sizeof(kPowerSupplyTag) - 1) != nullptr) {
+                            gotPowerSupplyUevent = true;
+                        }
+                    }
+                }
+                if (wakeIdx >= 0 && (pfds[wakeIdx].revents & POLLIN)) {
+                    uint64_t val = 0;
+                    while (read(mWakeFd, &val, sizeof(val)) > 0) {
+                    }
                 }
             }
         } else {
             usleep(static_cast<useconds_t>(pollTimeoutMs) * 1000U);
+        }
+
+        if (!mRunning.load(std::memory_order_relaxed)) {
+            break;
         }
 
         int bypassProp = isBypassPropEnabled() ? 1 : 0;
@@ -437,42 +495,51 @@ void Charger::runMonitorLoop() {
             }
         }
 
-        // Re-evaluate bypass/charge-limit policy whenever battery capacity
-        // changes (e.g. crossing 80% charge limit or 15% safety floor) OR
-        // whenever the sysfs node diverges from the last applied value.
-        int capacity = readIntPath(capacityNodePath());
-        int liveNode = readIntPath(bypassNodePath());
-        bool capChanged = (capacity != kReadError && capacity != kIoError &&
-                           capacity != lastCapacity);
-        bool nodeDiverged = (liveNode != kReadError && liveNode != kIoError &&
-                             liveNode != lastBypassNode);
-        if (capChanged || nodeDiverged) {
-            if (capacity != kReadError && capacity != kIoError) {
-                lastCapacity = capacity;
+        // Only poll capacity & bypass node when a bypass/charge-limit/MMI policy
+        // is actually active (these nodes are silent in dmesg).
+        if (hasActiveBypassPolicy()) {
+            int capacity = readIntPath(capacityNodePath());
+            int liveNode = readIntPath(bypassNodePath());
+            bool capChanged = (capacity != kReadError && capacity != kIoError &&
+                               capacity != lastCapacity);
+            bool nodeDiverged = (liveNode != kReadError && liveNode != kIoError &&
+                                 liveNode != lastBypassNode);
+            if (capChanged || nodeDiverged) {
+                if (capacity != kReadError && capacity != kIoError) {
+                    lastCapacity = capacity;
+                }
+                int applied = applyBypassPolicy(false);
+                if (applied >= 0) {
+                    lastBypassNode = applied;
+                }
             }
-            int applied = applyBypassPolicy(false);
-            if (applied >= 0) {
-                lastBypassNode = applied;
-            }
+        } else {
+            lastCapacity = -1;
+            lastBypassNode = -1;
         }
 
+        // Check silent online/status nodes; ONLY invoke mFastCharge->refresh()
+        // on real SUBSYSTEM=power_supply uevents or online/status transitions
+        // (never on bare poll timeouts, which previously spammed Samsung
+        // sec_battery's sec_bat_show_attrs into dmesg every 500ms).
         int online = isPowerOnline() ? 1 : 0;
         std::string status = readStringPath(a52s::kBatteryStatus);
-        if (mFastCharge) {
-            mFastCharge->refresh();
-        }
-        int watts = mFastCharge ? mFastCharge->getPowerWatts() : 0;
-
-        if (watts != lastWatts || online != lastOnline || status != lastStatus) {
-            if (rianixia_debug::debug_enabled()) {
-                __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                                    "Power change: watts=%d->%d online=%d->%d status=%s->%s",
-                                    lastWatts, watts, lastOnline, online,
-                                    lastStatus.c_str(), status.c_str());
+        if (gotPowerSupplyUevent || online != lastOnline || status != lastStatus) {
+            if (mFastCharge) {
+                mFastCharge->refresh();
             }
-            lastWatts = watts;
-            lastOnline = online;
-            lastStatus = status;
+            int watts = mFastCharge ? mFastCharge->getPowerWatts() : 0;
+            if (watts != lastWatts || online != lastOnline || status != lastStatus) {
+                if (rianixia_debug::debug_enabled()) {
+                    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                        "Power change: watts=%d->%d online=%d->%d status=%s->%s",
+                                        lastWatts, watts, lastOnline, online,
+                                        lastStatus.c_str(), status.c_str());
+                }
+                lastWatts = watts;
+                lastOnline = online;
+                lastStatus = status;
+            }
         }
     }
 
@@ -493,7 +560,7 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::getFastCharge(int* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     *_out = mFastCharge ? mFastCharge->getFastCharge() : 0;
     return ::ndk::ScopedAStatus::ok();
@@ -501,7 +568,7 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::getPsyFastChgType(int* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     *_out = mFastCharge ? mFastCharge->getFastChgType() : CHG_TECH_UNKNOWN;
     return ::ndk::ScopedAStatus::ok();
@@ -509,7 +576,7 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::getPsyChargeTech(int* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     *_out = mFastCharge ? toExternalChargeTechnology(mFastCharge->getChargeTechnology()) : 0;
     return ::ndk::ScopedAStatus::ok();
@@ -517,7 +584,7 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::getBattVoocChgIng(int* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     *_out = (mFastCharge && mFastCharge->getChargeTechnology() == CHG_TECH_SVOOC) ? 1 : 0;
     return ::ndk::ScopedAStatus::ok();
@@ -561,6 +628,7 @@ void Charger::start() {
         state().mmiChargingDisabled = (enable == 0) ? 1 : 0;
     }
     applyBypassPolicy(true);
+    wakeMonitor();
     *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -656,7 +724,7 @@ void Charger::start() {
         state().screenStatus = arg0;
     }
     if (arg0 == 1 && mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     *_out = 0;
     return ::ndk::ScopedAStatus::ok();
@@ -722,9 +790,6 @@ void Charger::start() {
 // ---------------------------------------------------------------------------
 
 ::ndk::ScopedAStatus Charger::healthd_update_ui_soc_decimal(std::string* _out) {
-    if (mFastCharge) {
-        mFastCharge->refresh();
-    }
     int capacity = readIntPath(a52s::kBatteryCapacity);
     if (capacity < 0 || capacity > 100 || capacity == kReadError || capacity == kIoError) {
         capacity = 50;
@@ -818,12 +883,9 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::getChgConfig(int arg0, const std::string& value1,
                                            int arg2, std::string* _out) {
-    if (mFastCharge) {
-        mFastCharge->refresh();
-    }
-
     switch (arg0) {
         case 0:  // GET_UI_CHG_ICON_TYPE
+            if (mFastCharge) mFastCharge->refreshIfStale();
             *_out = std::to_string(mFastCharge
                     ? toExternalChargeTechnology(mFastCharge->getChargeTechnology())
                     : 0);
@@ -831,12 +893,14 @@ void Charger::start() {
         case 1:  // GET_UI_POWER_VALUE
         case 3:  // GET_ADAPTER_POWER_VALUE
         case 4:  // GET_CPA_POWER_VALUE
+            if (mFastCharge) mFastCharge->refreshIfStale();
             *_out = std::to_string(mFastCharge ? mFastCharge->getPowerWatts() : 0);
             return ::ndk::ScopedAStatus::ok();
         case 2:  // GET_DEVICE_POWER_VALUE
             *_out = std::to_string(kDeviceMaxWatts);
             return ::ndk::ScopedAStatus::ok();
         case 6:  // IS_SUPPORT_SINGLE_HYPER_SPEED
+            if (mFastCharge) mFastCharge->refreshIfStale();
             *_out = std::to_string(mFastCharge ? mFastCharge->getFastCharge() : 0);
             return ::ndk::ScopedAStatus::ok();
         case 7:  // GET_BATT_EXPANSION_STATE
@@ -867,6 +931,9 @@ void Charger::start() {
             return ::ndk::ScopedAStatus::ok();
         case 29:  // GET_CHARGER_INFO
         case 30: {  // GET_CHARGER_INFO_UPDATE — exact 19-key ColorOS 17 Update JSON
+            if (mFastCharge) {
+                mFastCharge->refreshIfStale();
+            }
             int batteryRm = 0;
             int batteryFcc = 0;
             int otgOnline = 0;
@@ -958,6 +1025,7 @@ void Charger::start() {
                 state().bypass.gameTargetPercent = targetPercent;
             }
             applyBypassPolicy(true);
+            wakeMonitor();
             break;
         }
         case 5:
@@ -975,6 +1043,7 @@ void Charger::start() {
                 }
             }
             applyBypassPolicy(false);
+            wakeMonitor();
             break;
         }
         default:
@@ -1135,7 +1204,7 @@ void Charger::start() {
 
 ::ndk::ScopedAStatus Charger::queryChargeInfo(std::string* _out) {
     if (mFastCharge) {
-        mFastCharge->refresh();
+        mFastCharge->refreshIfStale();
     }
     _out->clear();
 

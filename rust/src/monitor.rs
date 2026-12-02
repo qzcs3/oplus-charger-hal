@@ -11,9 +11,10 @@ use crate::constants::a52s;
 use crate::nodes;
 use crate::props;
 
-const ACTIVE_POLL_MS: i32 = 500;
-const IDLE_POLL_MS: i32 = 1500;
+const BYPASS_POLL_MS: i32 = 1000;
+const IDLE_POLL_MS: i32 = 5000;
 const UEVENT_BUFFER_SIZE: usize = 2048;
+const POWER_SUPPLY_TAG: &[u8] = b"SUBSYSTEM=power_supply";
 
 pub fn trigger_battery_update(_force: bool) {
     // Intentionally a no-op under SELinux Enforcing Treble: kernel power_supply
@@ -27,9 +28,9 @@ fn is_power_online() -> bool {
 }
 
 pub fn run_monitor_loop(charger: &Charger) {
-    let mut last_watts: i32 = -1;
-    let mut last_online: i32 = -1;
-    let mut last_status = String::new();
+    let mut last_online: i32 = is_power_online() as i32;
+    let mut last_status = nodes::read_string_path(a52s::BATTERY_STATUS);
+    let mut last_watts: i32 = charger.fast_charge_watts_pub();
     let mut last_capacity: i32 = -1;
     let mut last_bypass_prop: i32 = props::is_bypass_prop_enabled() as i32;
     let mut last_bypass_node: i32 = -1;
@@ -69,37 +70,100 @@ pub fn run_monitor_loop(charger: &Charger) {
     }
 
     while charger.running() {
-        let poll_timeout_ms = if last_online == 1 {
-            ACTIVE_POLL_MS
+        let poll_timeout_ms = if charger.has_active_bypass_policy() {
+            BYPASS_POLL_MS
         } else {
             IDLE_POLL_MS
         };
+        let mut got_power_supply_uevent = false;
 
+        let wake_fd = charger.wake_fd();
+        let mut pfds = [
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let mut nfds: usize = 0;
+        let mut uevent_idx: Option<usize> = None;
+        let mut wake_idx: Option<usize> = None;
         if uevent_fd >= 0 {
-            let mut pfd = libc::pollfd {
+            uevent_idx = Some(nfds);
+            pfds[nfds] = libc::pollfd {
                 fd: uevent_fd,
                 events: libc::POLLIN as i16,
                 revents: 0,
             };
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_timeout_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN as i16) != 0 {
-                let mut buf = [0u8; UEVENT_BUFFER_SIZE];
-                loop {
-                    let n = unsafe {
-                        libc::recv(
-                            uevent_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if n <= 0 {
-                        break;
+            nfds += 1;
+        }
+        if wake_fd >= 0 {
+            wake_idx = Some(nfds);
+            pfds[nfds] = libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN as i16,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+
+        if nfds > 0 {
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as u64, poll_timeout_ms) };
+            if ret > 0 {
+                if let Some(idx) = uevent_idx {
+                    if (pfds[idx].revents & libc::POLLIN as i16) != 0 {
+                        let mut buf = [0u8; UEVENT_BUFFER_SIZE];
+                        loop {
+                            let n = unsafe {
+                                libc::recv(
+                                    uevent_fd,
+                                    buf.as_mut_ptr() as *mut libc::c_void,
+                                    buf.len(),
+                                    libc::MSG_DONTWAIT,
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
+                            let slice = &buf[..n as usize];
+                            if slice
+                                .windows(POWER_SUPPLY_TAG.len())
+                                .any(|w| w == POWER_SUPPLY_TAG)
+                            {
+                                got_power_supply_uevent = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(idx) = wake_idx {
+                    if (pfds[idx].revents & libc::POLLIN as i16) != 0 {
+                        let mut val: u64 = 0;
+                        loop {
+                            let n = unsafe {
+                                libc::read(
+                                    wake_fd,
+                                    (&mut val as *mut u64) as *mut libc::c_void,
+                                    std::mem::size_of::<u64>(),
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         } else {
             std::thread::sleep(Duration::from_millis(poll_timeout_ms as u64));
+        }
+
+        if !charger.running() {
+            break;
         }
 
         let bypass_prop = props::is_bypass_prop_enabled() as i32;
@@ -117,32 +181,38 @@ pub fn run_monitor_loop(charger: &Charger) {
             }
         }
 
-        let capacity = nodes::read_int_path(&Charger::capacity_node_path());
-        let live_node = nodes::read_int_path(&Charger::bypass_node_path());
-        let cap_changed = !nodes::is_error(capacity) && capacity != last_capacity;
-        let node_diverged = !nodes::is_error(live_node) && live_node != last_bypass_node;
-        if cap_changed || node_diverged {
-            if !nodes::is_error(capacity) {
-                last_capacity = capacity;
+        if charger.has_active_bypass_policy() {
+            let capacity = nodes::read_int_path(&Charger::capacity_node_path());
+            let live_node = nodes::read_int_path(&Charger::bypass_node_path());
+            let cap_changed = !nodes::is_error(capacity) && capacity != last_capacity;
+            let node_diverged = !nodes::is_error(live_node) && live_node != last_bypass_node;
+            if cap_changed || node_diverged {
+                if !nodes::is_error(capacity) {
+                    last_capacity = capacity;
+                }
+                let applied = charger.apply_bypass_policy(false);
+                if applied >= 0 {
+                    last_bypass_node = applied;
+                }
             }
-            let applied = charger.apply_bypass_policy(false);
-            if applied >= 0 {
-                last_bypass_node = applied;
-            }
+        } else {
+            last_capacity = -1;
+            last_bypass_node = -1;
         }
 
         let online = is_power_online() as i32;
         let status = nodes::read_string_path(a52s::BATTERY_STATUS);
-        charger.fast_charge_refresh_pub();
-        let watts = charger.fast_charge_watts_pub();
-
-        if watts != last_watts || online != last_online || status != last_status {
-            crate::log::info(&format!(
-                "Power change detected: watts={last_watts}->{watts} online={last_online}->{online} status={last_status}->{status}"
-            ));
-            last_watts = watts;
-            last_online = online;
-            last_status = status;
+        if got_power_supply_uevent || online != last_online || status != last_status {
+            charger.fast_charge_refresh_pub();
+            let watts = charger.fast_charge_watts_pub();
+            if watts != last_watts || online != last_online || status != last_status {
+                crate::log::info(&format!(
+                    "Power change detected: watts={last_watts}->{watts} online={last_online}->{online} status={last_status}->{status}"
+                ));
+                last_watts = watts;
+                last_online = online;
+                last_status = status;
+            }
         }
     }
 
@@ -165,6 +235,8 @@ pub mod libc {
     pub const NETLINK_KOBJECT_UEVENT: c_int = 15;
     pub const POLLIN: c_int = 1;
     pub const MSG_DONTWAIT: c_int = 0x40;
+    pub const EFD_CLOEXEC: c_int = 0o2000000;
+    pub const EFD_NONBLOCK: c_int = 0o4000;
 
     #[repr(C)]
     pub struct sockaddr_nl {
@@ -193,5 +265,8 @@ pub mod libc {
         pub fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int;
         pub fn poll(fds: *mut pollfd, nfds: u64, timeout: c_int) -> c_int;
         pub fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+        pub fn eventfd(initval: u32, flags: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     }
 }
