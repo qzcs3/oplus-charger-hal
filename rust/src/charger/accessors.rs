@@ -189,7 +189,7 @@ impl Charger {
     pub fn getPsyTypeOrientation(&self) -> i32 {
         clamp0(read_node_int(
             "/sys/class/power_supply/usb/typec_cc_orientation",
-            Some(a52s::CCIC_STATE),
+            Some("/sys/class/oplus_chg/usb/typec_cc_orientation"),
         ))
     }
 
@@ -305,11 +305,7 @@ impl Charger {
         if !(0..=100).contains(&level) {
             return -1;
         }
-        let siop = if level <= 10 {
-            (100 - level * 10).clamp(10, 100)
-        } else {
-            level.clamp(10, 100)
-        };
+        let siop = (100 - level.saturating_mul(10)).clamp(10, 100);
         let path = std::env::var("OPLUS_CHARGER_SIOP_NODE")
             .ok()
             .filter(|v| !v.is_empty())
@@ -468,10 +464,7 @@ impl Charger {
     }
 
     pub fn getPsyBatterySN(&self) -> String {
-        read_node_str(
-            a52s::BATTERY_ID,
-            Some("/sys/class/oplus_chg/battery/battery_sn"),
-        )
+        read_node_str_single("/sys/class/oplus_chg/battery/battery_sn")
     }
 
     pub fn getBattGaugeInfo(&self) -> String {

@@ -30,8 +30,19 @@ pub fn run_monitor_loop(charger: &Charger) {
     let mut last_watts: i32 = -1;
     let mut last_online: i32 = -1;
     let mut last_status = String::new();
-    let mut last_bypass_prop: i32 = -1;
+    let mut last_capacity: i32 = -1;
+    let mut last_bypass_prop: i32 = props::is_bypass_prop_enabled() as i32;
     let mut last_bypass_node: i32 = -1;
+    if last_bypass_prop == 1 {
+        {
+            let mut st = charger.lock_state();
+            st.bypass.game_switch = 1;
+        }
+        let applied = charger.apply_bypass_policy(true);
+        if applied >= 0 {
+            last_bypass_node = applied;
+        }
+    }
 
     let mut uevent_fd = -1i32;
     unsafe {
@@ -96,8 +107,9 @@ pub fn run_monitor_loop(charger: &Charger) {
             last_bypass_prop = bypass_prop;
             {
                 let mut st = charger.lock_state();
+                // Only drive game_switch from the vendor prop; never clobber
+                // Battery Settings' independent up_limit_enabled state.
                 st.bypass.game_switch = bypass_prop;
-                st.bypass.up_limit_enabled = bypass_prop;
             }
             let applied = charger.apply_bypass_policy(true);
             if applied >= 0 {
@@ -105,8 +117,14 @@ pub fn run_monitor_loop(charger: &Charger) {
             }
         }
 
+        let capacity = nodes::read_int_path(&Charger::capacity_node_path());
         let live_node = nodes::read_int_path(&Charger::bypass_node_path());
-        if !nodes::is_error(live_node) && live_node != last_bypass_node {
+        let cap_changed = !nodes::is_error(capacity) && capacity != last_capacity;
+        let node_diverged = !nodes::is_error(live_node) && live_node != last_bypass_node;
+        if cap_changed || node_diverged {
+            if !nodes::is_error(capacity) {
+                last_capacity = capacity;
+            }
             let applied = charger.apply_bypass_policy(false);
             if applied >= 0 {
                 last_bypass_node = applied;

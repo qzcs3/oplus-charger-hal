@@ -93,6 +93,13 @@ int main() {
     check("parse malformed game toggle", -1, parseGameToggle("invalid", &target));
     check("parse empty switch value", -1, parseGameToggle("20+switch=", &target));
 
+    // Default Inputs must indicate "nothing requested" (decide() == false).
+    {
+        Inputs def;
+        int val = -1;
+        check("default Inputs returns false (no-op)", 0, decide(def, &val) ? 1 : 0);
+    }
+
     // Unknown capacity with target: nothing engages.
     check("game on, target 40, capacity unknown", 0, nodeFor(1, 40, -1, 0, -1));
 

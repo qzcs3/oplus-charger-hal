@@ -17,13 +17,17 @@
 #include <android/binder_process.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <unistd.h>
 
 #include "aidl/vendor/oplus/hardware/charger/ICharger.h"
 #include "aidl/vendor/oplus/hardware/charger/testKitFeatureTestResult.h"
 #include "charger/Charger.h"
+#include "charger/ChgDetectionCheck.h"
 
 namespace {
 
@@ -192,6 +196,8 @@ int main() {
         }
     }
     checkBool("getChgConfig(30) contains all 19 keys", allKeys);
+    checkBool("getChgConfig(30) chargeTimeRemaining >= 0 (never -1)",
+              json30.find("\"chargeTimeRemaining\":-") == std::string::npos);
     printf("INFO  flag30 JSON: %s\n", json30.c_str());
 
     std::string flag31;
@@ -259,6 +265,113 @@ int main() {
               client->setPsyOtgSwitch("2", &ret).isOk() && ret == -1);
     checkBool("setPsyOtgSwitch(\"abc\") -> -1",
               client->setPsyOtgSwitch("abc", &ret).isOk() && ret == -1);
+
+    printf("\n== 7. Regression tests (cool_down monotonicity, uevent, clean sentinels) ==\n");
+    {
+        int32_t orient = -1;
+        std::string sn;
+        checkBool("getPsyTypeOrientation == 0 (no ccic/state cross-wire)",
+                  client->getPsyTypeOrientation(&orient).isOk() && orient == 0);
+        checkBool("getPsyBatterySN == \"\" (no batt_battery_id cross-wire)",
+                  client->getPsyBatterySN(&sn).isOk() && sn.empty());
+
+        vendor::oplus::hardware::charger::ChgDetectionCheck det;
+        int ufd = det.oplusUeventOpenSocket(2048, false);
+        checkBool("ChgDetectionCheck::oplusUeventOpenSocket(2048) >= 0", ufd >= 0);
+        if (ufd >= 0) {
+            close(ufd);
+        }
+
+        const char* tmpSiop = "/data/local/tmp/v12_siop_test";
+        {
+            std::ofstream f(tmpSiop);
+            f << "100";
+        }
+        setenv("OPLUS_CHARGER_SIOP_NODE", tmpSiop, 1);
+        struct CoolCase {
+            const char* in;
+            const char* want;
+        };
+        const CoolCase coolCases[] = {
+                {"0", "100"}, {"1", "90"}, {"5", "50"}, {"9", "10"},
+                {"10", "10"}, {"15", "10"}, {"32", "10"}, {"100", "10"},
+        };
+        for (const CoolCase& cc : coolCases) {
+            // Regular temp files do not auto-truncate on O_WRONLY like sysfs nodes do.
+            { std::ofstream trunc(tmpSiop, std::ios::trunc); }
+            int32_t wrc = -1;
+            client->setChargerCoolDown(cc.in, &wrc);
+            std::ifstream in(tmpSiop);
+            std::string got;
+            in >> got;
+            std::string label = std::string("setChargerCoolDown(") + cc.in + ") -> siop " + cc.want;
+            checkStrEq(label.c_str(), cc.want, got);
+        }
+        unsetenv("OPLUS_CHARGER_SIOP_NODE");
+        unlink(tmpSiop);
+
+        // Prove monitor loop dynamically enforces 80% charge limit AND 15% safety floor
+        // as battery capacity changes without clobbering on startup.
+        const char* tmpCap = "/data/local/tmp/v12_cap_test";
+        const char* tmpBypass = "/data/local/tmp/v12_bypass_test";
+        const char* tmpPt = "/data/local/tmp/v12_pt_test";
+        {
+            std::ofstream f1(tmpCap); f1 << "79";
+            std::ofstream f2(tmpBypass); f2 << "0";
+            std::ofstream f3(tmpPt); f3 << "0";
+        }
+        setenv("OPLUS_CHARGER_CAPACITY_PATH", tmpCap, 1);
+        setenv("OPLUS_CHARGER_BYPASS_NODE", tmpBypass, 1);
+        setenv("OPLUS_CHARGER_PASSTHROUGH_NODE", tmpPt, 1);
+
+        auto readFileInt = [](const char* p) -> int {
+            std::ifstream f(p);
+            int v = -1;
+            f >> v;
+            return v;
+        };
+        auto waitForBypass = [&](int want, int maxMs) -> bool {
+            for (int waited = 0; waited <= maxMs; waited += 100) {
+                if (readFileInt(tmpBypass) == want) return true;
+                usleep(100 * 1000);
+            }
+            return readFileInt(tmpBypass) == want;
+        };
+
+        // Start monitor loop on a dedicated scoped Charger so ~Charger() joins
+        // the monitor thread before we unset the fixture env vars.
+        {
+            auto monImpl = ndk::SharedRefBase::make<Charger>();
+            auto monClient = ICharger::fromBinder(monImpl->asBinder());
+            monImpl->start();
+            int32_t cfgRc = -1;
+            monClient->setChgConfig(14, "2++1+80", 1, &cfgRc);
+            checkBool("80% limit at 79% -> bypass node stays 0", readFileInt(tmpBypass) == 0);
+            { std::ofstream f(tmpCap); f << "80"; }
+            checkBool("80% limit crossed (79->80%) -> monitor flips bypass to 1",
+                      waitForBypass(1, 2500));
+            { std::ofstream f(tmpCap); f << "79"; }
+            checkBool("80% limit dropped (80->79%) -> monitor flips bypass to 0",
+                      waitForBypass(0, 2500));
+
+            // Disable 80% limit; enable GameSpace bypass at 20% -> 1, then drop to 14% -> safety floor 0.
+            monClient->setChgConfig(14, "2++0+80", 1, &cfgRc);
+            { std::ofstream f(tmpCap); f << "20"; }
+            monClient->setChgConfig(25, "1+switch=1", 1, &cfgRc);
+            checkBool("GameSpace bypass at 20% -> bypass node == 1", readFileInt(tmpBypass) == 1);
+            { std::ofstream f(tmpCap); f << "14"; }
+            checkBool("GameSpace bypass dropped below 15% floor (20->14%) -> monitor flips to 0",
+                      waitForBypass(0, 2500));
+            monClient->setChgConfig(25, "1+switch=0", 1, &cfgRc);
+        }
+
+        unsetenv("OPLUS_CHARGER_CAPACITY_PATH");
+        unsetenv("OPLUS_CHARGER_BYPASS_NODE");
+        unsetenv("OPLUS_CHARGER_PASSTHROUGH_NODE");
+        unlink(tmpCap);
+        unlink(tmpBypass);
+        unlink(tmpPt);
+    }
 
     printf("\n%s: %d failure(s)\n", gFailures == 0 ? "PASS" : "FAIL", gFailures);
     return gFailures == 0 ? 0 : 1;

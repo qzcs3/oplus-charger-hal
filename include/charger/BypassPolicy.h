@@ -1,8 +1,8 @@
-// BypassPolicy.h - the decision logic behind the MTK bypass-charge node.
+// BypassPolicy.h - the decision logic behind the A52s bypass-charge node.
 //
-// The MTK/PE50 charger driver exposes one 0/1 flag,
-// /sys/devices/platform/charger/bypass_charger: 1 means the system runs on
-// the adapter (bypass) instead of charging the battery.
+// On Samsung Galaxy A52s 5G (SM7325), /sys/class/power_supply/battery/batt_slate_mode
+// exposes a 0/1 flag (1 pauses battery charging / runs system on adapter;
+// mirrored to pass_through when PCA9468 PPS direct charging is active).
 //
 // Two independent Oplus features map onto that flag:
 //
@@ -36,8 +36,8 @@ struct Inputs {
     int gameTargetPercent = 0;
     // Charge limit percent from the battery settings, 0 = unknown.
     int upLimitPercent = 0;
-    // Charge limit enabled state from the battery settings, 0 = off.
-    int upLimitEnabled = 0;
+    // Charge limit enabled state from the battery settings: 1 = on, 0 = off, -1 = never set.
+    int upLimitEnabled = -1;
     // Actual battery percent, negative when it cannot be read.
     int capacity = -1;
 };

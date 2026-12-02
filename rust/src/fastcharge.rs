@@ -21,10 +21,13 @@ fn is_samsung_super_fast_type(t: &str) -> bool {
     t.contains("APDO") || t.contains("PPS") || t.contains("DC") || t.contains("FPDO_DC")
 }
 
-fn is_samsung_hv_fast_type(t: &str) -> bool {
+pub(crate) fn is_samsung_hv_fast_type(t: &str) -> bool {
+    if t == "HV_ERR" {
+        return false;
+    }
     matches!(
         t,
-        "AFC" | "QC20" | "QC30" | "PD" | "PDIC" | "PD_HIGH" | "HV_MAINS" | "HV_PREPARE_MAINS" | "HV_ERR"
+        "AFC" | "QC20" | "QC30" | "PD" | "PDIC" | "PD_HIGH" | "HV_MAINS" | "HV_PREPARE_MAINS"
     ) || t.starts_with("HV_")
 }
 

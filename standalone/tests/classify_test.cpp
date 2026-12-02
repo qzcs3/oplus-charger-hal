@@ -162,6 +162,8 @@ int main(int argc, char** argv) {
     expectState("PPS 25 W (direct_charging_status=1)",
                 runSamsungCase(dir, 1, 0, "Charging", 2, 1, "PDIC_APDO", 9200, 2700), 2, 1, 25,
                 "SVOOC");
+    expectState("HV_ERR fallback (not fast charge)",
+                runSamsungCase(dir, 1, 0, "Charging", 0, 0, "HV_ERR", 0, 0), 0, 0, 0, "UNKNOWN");
     expectState("PPS 25 W (hv_charger_status=2)",
                 runSamsungCase(dir, 1, 0, "Charging", 2, 0, "HV_TA", 0, 0), 2, 1, 25, "SVOOC");
 

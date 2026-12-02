@@ -434,7 +434,10 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getPsyTypeOrientation(int* _out) {
-    int val = readNodeInt("/sys/class/power_supply/usb/typec_cc_orientation", a52s::kCcicState);
+    // Only read genuine Type-C CC orientation node; do not cross-wire to
+    // /sys/class/sec/ccic/state (which reports attach state, not CC1/CC2).
+    int val = readNodeInt("/sys/class/power_supply/usb/typec_cc_orientation",
+                          "/sys/class/oplus_chg/usb/typec_cc_orientation");
     *_out = clamp0(val);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -585,15 +588,16 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::setChargerCoolDown(const std::string& value0, int* _out) {
-    // Strictly validate numeric cool_down level (0..10) and translate to
-    // Samsung siop_level (100..10). Never write 0 to siop_level from cool_down.
+    // Strictly validate numeric OPlus cool_down level (0..100, where 0 = max
+    // speed and higher = stronger throttling) and translate monotonically to
+    // Samsung siop_level (100 = max speed, 10 = max throttle; never write 0,
+    // which halts charging on Samsung sec_battery).
     int level = 0;
     if (!parseStrictInt(value0, &level) || level < 0 || level > 100) {
         *_out = -1;
         return ::ndk::ScopedAStatus::ok();
     }
-    int siop = (level <= 10) ? std::clamp(100 - level * 10, 10, 100)
-                             : std::clamp(level, 10, 100);
+    int siop = std::clamp(100 - level * 10, 10, 100);
     std::string siopStr = std::to_string(siop);
     const char* envSiop = std::getenv("OPLUS_CHARGER_SIOP_NODE");
     const char* siopPath = (envSiop != nullptr && envSiop[0] != '\0')
@@ -650,8 +654,10 @@ int readA52sCycleCount() {
             ? envOtg
             : a52s::kBatteryOtgControl;
     int rc = writeNode(otgPath, nullptr, valStr);
-    sOtgSwitchState.store(parsed);
-    *_out = (rc < 0) ? 0 : rc;
+    if (rc >= 0) {
+        sOtgSwitchState.store(parsed);
+    }
+    *_out = rc;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -772,7 +778,9 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getPsyBatterySN(std::string* _out) {
-    *_out = readNodeStr(a52s::kBatteryId, "/sys/class/oplus_chg/battery/battery_sn");
+    // A52s does not expose an ASCII battery serial number node (batt_battery_id
+    // is an integer ADC type id "0", not a serial number). Return "" cleanly.
+    *_out = readNodeStrSingle("/sys/class/oplus_chg/battery/battery_sn");
     return ::ndk::ScopedAStatus::ok();
 }
 

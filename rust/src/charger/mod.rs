@@ -94,6 +94,13 @@ impl Charger {
         nodes::write_string_path(path, value)
     }
 
+    pub(crate) fn capacity_node_path() -> String {
+        std::env::var("OPLUS_CHARGER_CAPACITY_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| a52s::BATTERY_CAPACITY.to_string())
+    }
+
     pub(crate) fn bypass_node_path() -> String {
         std::env::var("OPLUS_CHARGER_BYPASS_NODE")
             .ok()
@@ -176,11 +183,11 @@ impl Charger {
 
     fn read_charge_time_remaining_minutes() -> i32 {
         if Self::read_string_path(a52s::BATTERY_STATUS) != "Charging" {
-            return -1;
+            return 0;
         }
         let sec = Self::read_int_path(a52s::BATTERY_TIME_TO_FULL_NOW);
         if nodes::is_error(sec) || sec <= 0 {
-            return -1;
+            return 0;
         }
         (sec + 59) / 60
     }
@@ -191,7 +198,7 @@ impl Charger {
         let game_active;
         {
             let mut st = self.lock_state();
-            st.bypass.capacity = Self::read_int_path(a52s::BATTERY_CAPACITY);
+            st.bypass.capacity = Self::read_int_path(&Self::capacity_node_path());
             let mut v = 0;
             let any = bypass::decide(&st.bypass, &mut v);
             if st.mmi_charging_disabled != 0 {
@@ -206,13 +213,21 @@ impl Charger {
         if !any_request && !force {
             return -1;
         }
-        let node = value.to_string();
-        Self::write_string_path(&Self::bypass_node_path(), &node);
+        let bypass_path = Self::bypass_node_path();
+        let current_node = Self::read_int_path(&bypass_path);
+        if force || nodes::is_error(current_node) || (current_node != 0) != (value != 0) {
+            let node = value.to_string();
+            Self::write_string_path(&bypass_path, &node);
+        }
         if game_active && nodes::clamp0(Self::read_int_path(a52s::BATTERY_DIRECT_CHARGING_STATUS)) > 0
         {
             Self::write_string_path(&Self::passthrough_node_path(), "1");
         } else if value == 0 {
-            Self::write_string_path(&Self::passthrough_node_path(), "0");
+            let pt_path = Self::passthrough_node_path();
+            let current_pt = Self::read_int_path(&pt_path);
+            if force || (!nodes::is_error(current_pt) && current_pt != 0) {
+                Self::write_string_path(&pt_path, "0");
+            }
         }
         value
     }
@@ -758,7 +773,9 @@ impl Charger {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| a52s::BATTERY_OTG_CONTROL.to_string());
         let rc = nodes::write_node(&path, None, if parsed == 1 { "1" } else { "0" });
-        OTG_SWITCH_STATE.store(parsed, Ordering::Relaxed);
-        if rc < 0 { 0 } else { rc }
+        if rc >= 0 {
+            OTG_SWITCH_STATE.store(parsed, Ordering::Relaxed);
+        }
+        rc
     }
 }

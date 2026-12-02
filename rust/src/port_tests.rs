@@ -70,6 +70,46 @@ fn bypass_low_battery_floor() {
     assert_eq!(node_for(1, 0, -1, 0, 5), 0);
     assert_eq!(node_for(1, 0, -1, 0, 14), 0);
     assert_eq!(node_for(1, 0, -1, 0, 15), 1);
+
+    // Default BypassInputs must indicate "nothing requested" (decide == false).
+    let def = BypassInputs::default();
+    let mut val = -1;
+    assert!(!bypass::decide(&def, &mut val));
+}
+
+#[test]
+fn cooldown_monotonic_and_hv_err_rejected() {
+    assert!(!crate::fastcharge::is_samsung_hv_fast_type("HV_ERR"));
+    assert!(crate::fastcharge::is_samsung_hv_fast_type("AFC"));
+    assert!(crate::fastcharge::is_samsung_hv_fast_type("HV_MAINS"));
+
+    let tmp = std::env::temp_dir().join(format!("oplus_siop_test_{}", std::process::id()));
+    std::fs::write(&tmp, "100").unwrap();
+    // SAFETY: unit test runs single-key env var scoped to this temp file.
+    unsafe { std::env::set_var("OPLUS_CHARGER_SIOP_NODE", &tmp) };
+    let c = Charger::new();
+    for (level, want) in [
+        ("0", "100"),
+        ("1", "90"),
+        ("5", "50"),
+        ("9", "10"),
+        ("10", "10"),
+        ("15", "10"),
+        ("32", "10"),
+        ("100", "10"),
+    ] {
+        // Regular temp files do not auto-truncate on O_WRONLY like sysfs nodes do.
+        std::fs::write(&tmp, "").unwrap();
+        assert!(c.setChargerCoolDown(level) > 0);
+        let got = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(got, want, "cool_down={level}");
+    }
+    unsafe { std::env::remove_var("OPLUS_CHARGER_SIOP_NODE") };
+    let _ = std::fs::remove_file(&tmp);
+
+    // Non-charging JSON must report chargeTimeRemaining == 0 (never -1).
+    let json = c.txn_getChgConfig_with_version(30, "", 1, 12);
+    assert!(json.contains("\"chargeTimeRemaining\":0,"), "got: {json}");
 }
 
 #[test]

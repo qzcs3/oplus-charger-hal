@@ -47,9 +47,9 @@ impl ChgDetectionCheck {
                 return -1;
             }
 
-            // The kernel doubles the requested buffer; if it is still too
-            // small ask for the exact size with SO_RCVBUFFORCE, exactly as
-            // the C++ socket setup does.
+            // The kernel doubles the requested buffer; only attempt
+            // SO_RCVBUFFORCE if the granted buffer is still smaller than
+            // requested, and ignore EPERM when running as non-root `user system`.
             let mut actual: i32 = 0;
             let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
             if libc::getsockopt(
@@ -63,7 +63,7 @@ impl ChgDetectionCheck {
                 libc::close(fd);
                 return -1;
             }
-            if size * 2 <= actual {
+            if actual < size {
                 let forced = size;
                 let _ = libc::setsockopt(
                     fd,

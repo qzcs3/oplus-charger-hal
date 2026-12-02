@@ -109,6 +109,9 @@ bool isSamsungSuperFastType(const std::string& t) {
 }
 
 bool isSamsungHvFastType(const std::string& t) {
+    if (t == "HV_ERR") {
+        return false;
+    }
     return t == "AFC" ||
            t == "QC20" ||
            t == "QC30" ||
@@ -117,7 +120,6 @@ bool isSamsungHvFastType(const std::string& t) {
            t == "PD_HIGH" ||
            t == "HV_MAINS" ||
            t == "HV_PREPARE_MAINS" ||
-           t == "HV_ERR" ||
            t.find("HV_") == 0;
 }
 

@@ -56,20 +56,17 @@ int ChgDetectionCheck::oplusUeventOpenSocket(int bufferSize, bool passCredential
         return -1;
     }
 
-    // The kernel doubles the requested buffer; if it is still too small ask
-    // for the exact size with SO_RCVBUFFORCE, exactly as the shipped
-    // oplus_uevent_open_socket does.
+    // The kernel doubles the requested buffer; only attempt SO_RCVBUFFORCE if
+    // the granted buffer is still smaller than requested, and treat EPERM
+    // (expected when running as non-root `user system`) as non-fatal.
     socklen_t len = sizeof(size);
     int actual = 0;
     if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &len) < 0) {
         close(fd);
         return -1;
     }
-    if (size * 2 <= actual) {
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size)) < 0) {
-            close(fd);
-            return -1;
-        }
+    if (actual < size) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size));
     }
 
     int creds = passCredentials ? 1 : 0;
@@ -79,7 +76,7 @@ int ChgDetectionCheck::oplusUeventOpenSocket(int bufferSize, bool passCredential
     memset(&addr, 0, sizeof(addr));
     addr.nl_family = AF_NETLINK;
     addr.nl_pid = 0;
-    addr.nl_groups = 0xffffffff;  // every group, as the shipped code binds
+    addr.nl_groups = 1;  // kernel uevent multicast group
     if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
         close(fd);
         return -1;

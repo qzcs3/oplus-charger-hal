@@ -1,4 +1,4 @@
-// BypassPolicy.cpp - the decision logic behind the MTK bypass-charge node.
+// BypassPolicy.cpp - the decision logic behind the A52s bypass-charge node.
 //
 // See include/charger/BypassPolicy.h for the contract.
 #include "charger/BypassPolicy.h"

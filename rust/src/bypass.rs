@@ -1,27 +1,37 @@
-// bypass.rs - the decision logic behind the MTK bypass-charge node.
+// bypass.rs - the decision logic behind the A52s bypass-charge node.
 //
 // A direct port of src/BypassPolicy.cpp.  The two features are independent
-// requests that share one node:
+// requests that share one node (batt_slate_mode on Samsung A52s):
 //
 //   * the GameSpace toggle (setChgConfig 0x19) carries a charge target
 //     percent in its payload when the client sends one ("<pct>+switch=1").
-//     Without a target it engages as soon as it is switched on.
+//     Without a target it engages at capacity >= 15% as soon as switched on.
 //   * the charge limit from the battery settings (setChgConfig 0x5/0xe)
 //     carries the limit percent; the node goes to 1 at and above that
 //     percent, and back to 0 below it so the battery keeps charging.
-//
-// A GameSpace toggle that carries no target of its own follows the charge
-// limit.
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BypassInputs {
     /// -1 = never asked, 0/1 = the requested state.
     pub game_switch: i32,
     pub game_target_percent: i32,
+    /// -1 = never asked, 0/1 = the requested state.
     pub up_limit_enabled: i32,
     pub up_limit_percent: i32,
     /// The live battery percent, or a negative sentinel when unknown.
     pub capacity: i32,
+}
+
+impl Default for BypassInputs {
+    fn default() -> Self {
+        Self {
+            game_switch: -1,
+            game_target_percent: 0,
+            up_limit_enabled: -1,
+            up_limit_percent: 0,
+            capacity: -1,
+        }
+    }
 }
 
 fn is_percent(v: i32) -> bool {

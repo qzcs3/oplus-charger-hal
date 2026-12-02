@@ -188,6 +188,14 @@ int clamp0(int val) {
     return (val == kReadError || val == kIoError || val == kParseError) ? 0 : val;
 }
 
+const char* capacityNodePath() {
+    const char* envPath = std::getenv("OPLUS_CHARGER_CAPACITY_PATH");
+    if (envPath != nullptr && envPath[0] != '\0') {
+        return envPath;
+    }
+    return a52s::kBatteryCapacity;
+}
+
 const char* bypassNodePath() {
     const char* envPath = std::getenv("OPLUS_CHARGER_BYPASS_NODE");
     if (envPath != nullptr && envPath[0] != '\0') {
@@ -263,11 +271,13 @@ bool isSupportedChgFuncFlag(int flag) {
 int readChargeTimeRemainingMinutes() {
     std::string status = readStringPath(a52s::kBatteryStatus);
     if (status != "Charging") {
-        return -1;
+        // Verified in donor ChargerInfo lambda (fn_00197bcc): returns uint32 0 when
+        // not charging or time_to_full_now <= 0 (never -1).
+        return 0;
     }
     int sec = readIntPath(a52s::kBatteryTimeToFullNow);
     if (sec == kReadError || sec == kIoError || sec <= 0) {
-        return -1;
+        return 0;
     }
     // Verified in donor ChargerInfo lambda (fn_00197bcc): ceil(seconds / 60).
     return (sec + 59) / 60;
@@ -299,7 +309,7 @@ int applyBypassPolicy(bool force) {
     {
         std::lock_guard<std::mutex> lock(state().mu);
         bypass::Inputs& in = state().bypass;
-        in.capacity = readIntPath(a52s::kBatteryCapacity);
+        in.capacity = readIntPath(capacityNodePath());
         anyRequest = bypass::decide(in, &value);
         if (state().mmiChargingDisabled != 0) {
             anyRequest = true;
@@ -310,15 +320,23 @@ int applyBypassPolicy(bool force) {
     if (!anyRequest && !force) {
         return -1;
     }
-    const std::string nodeVal = std::to_string(value);
-    writeStringPath(bypassNodePath(), nodeVal);
+    const char* bypassPath = bypassNodePath();
+    int currentNode = readIntPath(bypassPath);
+    if (force || currentNode == kReadError || currentNode == kIoError ||
+        (currentNode != 0) != (value != 0)) {
+        const std::string nodeVal = std::to_string(value);
+        writeStringPath(bypassPath, nodeVal);
+    }
 
     // On Samsung A52s with PCA9468 PPS direct charging active, also mirror
     // GameSpace bypass into pass_through; always clear pass_through when off.
     if (gameActive && clamp0(readIntPath(a52s::kBatteryDirectChargingStatus)) > 0) {
         writeStringPath(passThroughNodePath(), "1");
     } else if (value == 0) {
-        writeStringPath(passThroughNodePath(), "0");
+        int currentPt = readIntPath(passThroughNodePath());
+        if (force || (currentPt != kReadError && currentPt != kIoError && currentPt != 0)) {
+            writeStringPath(passThroughNodePath(), "0");
+        }
     }
     return value;
 }
@@ -361,8 +379,19 @@ void Charger::runMonitorLoop() {
     int lastWatts = -1;
     int lastOnline = -1;
     std::string lastStatus;
-    int lastBypassProp = -1;
+    int lastCapacity = -1;
+    int lastBypassProp = isBypassPropEnabled() ? 1 : 0;
     int lastBypassNode = -1;
+    if (lastBypassProp == 1) {
+        {
+            std::lock_guard<std::mutex> lock(state().mu);
+            state().bypass.gameSwitch = 1;
+        }
+        int applied = applyBypassPolicy(true);
+        if (applied >= 0) {
+            lastBypassNode = applied;
+        }
+    }
 
     int ueventFd = socket(PF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
                           NETLINK_KOBJECT_UEVENT);
@@ -398,8 +427,9 @@ void Charger::runMonitorLoop() {
             lastBypassProp = bypassProp;
             {
                 std::lock_guard<std::mutex> lock(state().mu);
+                // Only drive gameSwitch from the vendor prop; never clobber
+                // Battery Settings' independent upLimitEnabled state.
                 state().bypass.gameSwitch = bypassProp;
-                state().bypass.upLimitEnabled = bypassProp;
             }
             int applied = applyBypassPolicy(true);
             if (applied >= 0) {
@@ -407,8 +437,19 @@ void Charger::runMonitorLoop() {
             }
         }
 
+        // Re-evaluate bypass/charge-limit policy whenever battery capacity
+        // changes (e.g. crossing 80% charge limit or 15% safety floor) OR
+        // whenever the sysfs node diverges from the last applied value.
+        int capacity = readIntPath(capacityNodePath());
         int liveNode = readIntPath(bypassNodePath());
-        if (liveNode != kReadError && liveNode != kIoError && liveNode != lastBypassNode) {
+        bool capChanged = (capacity != kReadError && capacity != kIoError &&
+                           capacity != lastCapacity);
+        bool nodeDiverged = (liveNode != kReadError && liveNode != kIoError &&
+                             liveNode != lastBypassNode);
+        if (capChanged || nodeDiverged) {
+            if (capacity != kReadError && capacity != kIoError) {
+                lastCapacity = capacity;
+            }
             int applied = applyBypassPolicy(false);
             if (applied >= 0) {
                 lastBypassNode = applied;
