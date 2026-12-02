@@ -78,11 +78,22 @@ int main() {
     check("limit 80, battery 80", 1, nodeFor(-1, 0, 1, 80, 80));
     check("limit off, battery 90", 0, nodeFor(-1, 0, 0, 80, 90));
 
-    // The GameSpace toggle with no target of its own follows the charge limit.
-    check("game on, limit 80, battery 79", 0, nodeFor(1, 0, 1, 80, 79));
-    check("game on, limit 80, battery 80", 1, nodeFor(1, 0, 1, 80, 80));
+    // The GameSpace toggle without an explicit target engages immediately above
+    // the 15% safety floor, independent of the settings charge limit.
+    check("game on, no target, limit 80, battery 79", 1, nodeFor(1, 0, 1, 80, 79));
+    check("game on, no target, limit 80, battery 80", 1, nodeFor(1, 0, 1, 80, 80));
 
-    // Unknown capacity: nothing engages.
+    // Low-battery safety floor (15%) guards against starving a critically low battery.
+    check("game on, no target, battery 14 (below floor)", 0, nodeFor(1, 0, -1, 0, 14));
+    check("game on, no target, battery 15 (at floor)", 1, nodeFor(1, 0, -1, 0, 15));
+    check("game on, no target, capacity unknown", 0, nodeFor(1, 0, -1, 0, -1));
+
+    // Malformed payloads return safe sentinel values.
+    target = 99;
+    check("parse malformed game toggle", -1, parseGameToggle("invalid", &target));
+    check("parse empty switch value", -1, parseGameToggle("20+switch=", &target));
+
+    // Unknown capacity with target: nothing engages.
     check("game on, target 40, capacity unknown", 0, nodeFor(1, 40, -1, 0, -1));
 
     if (gFailures == 0) {

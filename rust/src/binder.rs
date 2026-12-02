@@ -83,6 +83,7 @@ unsafe extern "C" {
     pub fn AIBinder_Class_setOnDump(class: *mut AIBinder_Class, on_dump: Option<OnDump>);
 
     pub fn AIBinder_new(class: *const AIBinder_Class, args: *mut c_void) -> *mut AIBinder;
+    pub fn AIBinder_markVintfStability(binder: *mut AIBinder);
     pub fn AIBinder_incStrong(binder: *mut AIBinder);
     pub fn AIBinder_decStrong(binder: *mut AIBinder);
     pub fn AIBinder_associateClass(binder: *mut AIBinder, class: *const AIBinder_Class) -> bool;

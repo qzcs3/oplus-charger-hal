@@ -1,17 +1,15 @@
-// m0.rs - the OS/interface profile resolver (module M0 of the modular design).
+// m0.rs - the OS/interface profile resolver (module M0).
 //
-// Detection is FILESYSTEM-FIRST by explicit lead directive: the VINTF manifest
-// path decides which AIDL interface revision this HAL answers. No
-// `ro.build.version.*` (or any other system property) is read here — the
-// legacy props.rs detector false-positively classifies the OS15-layout X6739
-// as OS16, so it is not a valid layout signal.
+// Filesystem-first VINTF manifest detection (never reads ro.build.* props).
+// Parses <version> from either /odm/etc/vintf/manifest/manifest_oplus_charger_aidl.xml
+// or /vendor/etc/vintf/manifest/manifest_oplus_charger_aidl.xml so ColorOS 17 V12
+// installed on Samsung A52s /vendor resolves cleanly to V12.
 //
-//   /odm/etc/vintf/manifest/manifest_oplus_charger_aidl.xml   -> OS16 (v11)
-//   /vendor/etc/vintf/manifest/manifest_oplus_charger_aidl.xml -> OS15 (v6)
-//   neither                                                   -> fail-safe OS16
-//
-// Transaction codes 1..130 are identical in both revisions, so the profile
-// only changes the reserved-transaction answers and the getChgConfig codec.
+//   <version>12</version> -> ColorOS 17 (V12, hash 868f0bbef40e886a9d0f2c16520c828858cc2980)
+//   <version>11</version> -> ColorOS 16 (V11, hash 046dfc7a9ca30bfca848ced6e9474f47437b0db7)
+//   <version>9</version>  -> ColorOS 16 (V9,  hash 158dcbbfec4d4f60e5eef140694923c347514336)
+//   <version>6</version>  -> ColorOS 15 (V6,  hash ede5e600328119dbf1c38269f810a3fdce74029f)
+//   absent                -> fail-safe ColorOS 17 V12
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -23,16 +21,19 @@ pub const VENDOR_MANIFEST: &str =
 
 pub const OS15_VERSION: i32 = 6;
 pub const OS15_HASH: &str = "ede5e600328119dbf1c38269f810a3fdce74029f";
-pub const OS16_V11_VERSION: i32 = 11;
-pub const OS16_V11_HASH: &str = "046dfc7a9ca30bfca848ced6e9474f47437b0db7";
 pub const OS16_V9_VERSION: i32 = 9;
 pub const OS16_V9_HASH: &str = "158dcbbfec4d4f60e5eef140694923c347514336";
+pub const OS16_V11_VERSION: i32 = 11;
+pub const OS16_V11_HASH: &str = "046dfc7a9ca30bfca848ced6e9474f47437b0db7";
+pub const COS17_V12_VERSION: i32 = 12;
+pub const COS17_V12_HASH: &str = "868f0bbef40e886a9d0f2c16520c828858cc2980";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiFamily {
     Os15V6,
     Os16V9,
     Os16V11,
+    Cos17V12,
     Unknown,
 }
 
@@ -45,107 +46,84 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        // Fail safe to the stock OS16 surface: answering v6 with an OS16
-        // framework would break VINTF stability in the worse direction.
         Self {
             family: ApiFamily::Unknown,
-            version: OS16_V11_VERSION,
-            hash: OS16_V11_HASH,
+            version: COS17_V12_VERSION,
+            hash: COS17_V12_HASH,
         }
     }
 }
 
-/// Pure resolver used by the unit tests and reusable by other modules.
-/// `odm`/`vendor` are the manifest texts, not paths; `None` means absent.
-pub fn profile_from_manifests(odm: Option<&str>, vendor: Option<&str>) -> Profile {
-    if let Some(text) = odm {
-        let version = version_from_str(text).unwrap_or(OS16_V11_VERSION);
-        return match version {
-            OS16_V9_VERSION => Profile {
-                family: ApiFamily::Os16V9,
-                version: OS16_V9_VERSION,
-                hash: OS16_V9_HASH,
-            },
-            _ => Profile {
-                family: ApiFamily::Os16V11,
-                version: OS16_V11_VERSION,
-                hash: OS16_V11_HASH,
-            },
-        };
-    }
-    if vendor.is_some() {
-        return Profile {
+fn profile_for_version(version: i32) -> Profile {
+    match version {
+        OS15_VERSION => Profile {
             family: ApiFamily::Os15V6,
             version: OS15_VERSION,
             hash: OS15_HASH,
-        };
+        },
+        OS16_V9_VERSION => Profile {
+            family: ApiFamily::Os16V9,
+            version: OS16_V9_VERSION,
+            hash: OS16_V9_HASH,
+        },
+        OS16_V11_VERSION => Profile {
+            family: ApiFamily::Os16V11,
+            version: OS16_V11_VERSION,
+            hash: OS16_V11_HASH,
+        },
+        _ => Profile {
+            family: ApiFamily::Cos17V12,
+            version: COS17_V12_VERSION,
+            hash: COS17_V12_HASH,
+        },
+    }
+}
+
+/// Pure resolver used by unit tests and runtime detection.
+/// `odm`/`vendor` are manifest contents; `None` means absent.
+pub fn profile_from_manifests(odm: Option<&str>, vendor: Option<&str>) -> Profile {
+    if let Some(text) = odm {
+        let version = version_from_str(text).unwrap_or(COS17_V12_VERSION);
+        return profile_for_version(version);
+    }
+    if let Some(text) = vendor {
+        let version = version_from_str(text).unwrap_or(OS15_VERSION);
+        return profile_for_version(version);
     }
     Profile::default()
 }
 
-fn version_from_str(text: &str) -> Option<i32> {
+pub(crate) fn version_from_str(text: &str) -> Option<i32> {
     let start = text.find("<version>")? + "<version>".len();
     let end = start + text[start..].find("</version>")?;
     text[start..end].trim().parse::<i32>().ok()
 }
 
-/// Read the manifest paths once; no property access, no target execution.
 pub fn detect() -> Profile {
     if let Ok(p) = std::env::var("OPLUS_CHARGER_PROFILE") {
         match p.as_str() {
-            "os15_v6" => {
-                return Profile {
-                    family: ApiFamily::Os15V6,
-                    version: OS15_VERSION,
-                    hash: OS15_HASH,
-                }
-            }
-            "os16_v9" => {
-                return Profile {
-                    family: ApiFamily::Os16V9,
-                    version: OS16_V9_VERSION,
-                    hash: OS16_V9_HASH,
-                }
-            }
-            "os16_v11" => {
-                return Profile {
-                    family: ApiFamily::Os16V11,
-                    version: OS16_V11_VERSION,
-                    hash: OS16_V11_HASH,
-                }
-            }
+            "os15_v6" => return profile_for_version(OS15_VERSION),
+            "os16_v9" => return profile_for_version(OS16_V9_VERSION),
+            "os16_v11" => return profile_for_version(OS16_V11_VERSION),
+            "cos17_v12" => return profile_for_version(COS17_V12_VERSION),
             _ => {}
         }
     }
     let odm = if Path::new(ODM_MANIFEST).exists() {
-        std::fs::read_to_string(ODM_MANIFEST).ok()
+        std::fs::read_to_string(ODM_MANIFEST).ok().or_else(|| Some(String::new()))
     } else {
         None
     };
     let vendor = if Path::new(VENDOR_MANIFEST).exists() {
-        std::fs::read_to_string(VENDOR_MANIFEST).ok()
+        std::fs::read_to_string(VENDOR_MANIFEST).ok().or_else(|| Some(String::new()))
     } else {
         None
     };
-    // A path that exists but cannot be read still counts as present: the
-    // filesystem layout, not read access, is the detection signal.
-    let odm_text = odm.or_else(|| {
-        Path::new(ODM_MANIFEST)
-            .exists()
-            .then_some(String::new())
-    });
-    let vendor_text = vendor.or_else(|| {
-        Path::new(VENDOR_MANIFEST)
-            .exists()
-            .then_some(String::new())
-    });
-    profile_from_manifests(odm_text.as_deref(), vendor_text.as_deref())
+    profile_from_manifests(odm.as_deref(), vendor.as_deref())
 }
 
 static PROFILE: OnceLock<Profile> = OnceLock::new();
 
-/// Cached profile used by the binder dispatcher. Cached once per process:
-/// VINTF manifests do not change while the HAL is running.
 pub fn current_profile() -> &'static Profile {
     PROFILE.get_or_init(detect)
 }
@@ -155,11 +133,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn odm_manifest_selects_cos17_v12() {
+        let p = profile_from_manifests(Some("<hal><version>12</version></hal>"), None);
+        assert_eq!(p.family, ApiFamily::Cos17V12);
+        assert_eq!(p.version, 12);
+        assert_eq!(p.hash, COS17_V12_HASH);
+    }
+
+    #[test]
+    fn vendor_manifest_selects_cos17_v12_on_a52s() {
+        let p = profile_from_manifests(None, Some("<hal><version>12</version></hal>"));
+        assert_eq!(p.family, ApiFamily::Cos17V12);
+        assert_eq!(p.version, 12);
+        assert_eq!(p.hash, COS17_V12_HASH);
+    }
+
+    #[test]
     fn odm_manifest_selects_os16_v11() {
-        let p = profile_from_manifests(
-            Some("<hal><version>11</version></hal>"),
-            None,
-        );
+        let p = profile_from_manifests(Some("<hal><version>11</version></hal>"), None);
         assert_eq!(p.family, ApiFamily::Os16V11);
         assert_eq!(p.version, 11);
         assert_eq!(p.hash, OS16_V11_HASH);
@@ -176,10 +167,10 @@ mod tests {
     #[test]
     fn odm_wins_over_vendor() {
         let p = profile_from_manifests(
-            Some("<hal><version>11</version></hal>"),
+            Some("<hal><version>12</version></hal>"),
             Some("<hal><version>6</version></hal>"),
         );
-        assert_eq!(p.version, 11);
+        assert_eq!(p.version, 12);
     }
 
     #[test]
@@ -191,10 +182,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_manifests_fail_safe_to_os16() {
+    fn missing_manifests_fail_safe_to_cos17_v12() {
         let p = profile_from_manifests(None, None);
         assert_eq!(p.family, ApiFamily::Unknown);
-        assert_eq!(p.version, 11);
-        assert_eq!(p.hash, OS16_V11_HASH);
+        assert_eq!(p.version, 12);
+        assert_eq!(p.hash, COS17_V12_HASH);
     }
 }

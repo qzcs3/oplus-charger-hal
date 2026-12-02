@@ -1,25 +1,18 @@
-// FastChargeDetector.h - fast-charge / SuperVOOC classification.
+// FastChargeDetector.h - fast-charge / Super Fast Charging classification for
+// Samsung Galaxy A52s 5G (SM7325: SM5714 main charger + PCA9468 25W PPS direct
+// charger).
 //
-// WHY THIS EXISTS
-// ---------------
-// When the kernel oplus_chg driver is present it publishes the charge
-// technology and power in sysfs:
-//     /sys/class/power_supply/battery/fast_charge        0/1
-//     /sys/class/power_supply/battery/charge_technology  "VOOC"/"SVOOC"/...
-//     /sys/class/oplus_chg/battery/ppschg_power          watts
-//
-// When those nodes are absent, the detector falls back to the charger-driver
-// nodes:
-//     /sys/devices/platform/charger/Pump_Express      1 = fast-charge pump on
-//     /sys/devices/platform/charger/adapter_capacity  adapter output in watts
-//
-//     >= 45 W  -> SuperVOOC   (charge technology SVOOC, id 2)
-//     >= 33 W  -> fast charge (charge technology VOOC,  id 1)
-//     <  33 W  -> normal
-//
-// The watts decide the charge technology. The pump state is a separate signal,
-// reported on its own; it does not gate the classification, because an adapter
-// can negotiate 33 W or more without the VOOC pump.
+// Classification:
+//   - If oplus_chg kernel driver is present (rare/test fixture), honor it.
+//   - If an explicit wattage fixture node is supplied (OPLUS_CHARGER_CAPACITY_NODE
+//     or nodes.adapterCapacity), classify watts using A52s thresholds:
+//       >= 25 W -> SVOOC (id 2, Super Fast Charging)
+//       >= 15 W -> VOOC  (id 1, Fast Charging)
+//       <  15 W -> UNKNOWN (id 0, normal)
+//   - Otherwise read live Samsung A52s power_supply nodes:
+//       direct_charging_status == 1 || hv_charger_status >= 2 -> 25 W SVOOC
+//       hv_charger_status == 1 || AFC/QC/PD charging_type     -> 15 W VOOC
+//       otherwise (USB/TA/discharging)                        -> 0 W UNKNOWN
 #pragma once
 
 #include <mutex>
@@ -31,18 +24,18 @@ namespace hardware {
 namespace charger {
 
 struct FastChargeState {
-    int fastChgType = 0;   // charge technology id, see ChargeTechnology
-    int fastCharge = 0;    // 1 when a fast charge is in progress
-    int watts = 0;         // measured charging power in watts
-    bool pumpEngaged = false;  // Pump_Express state
-    bool valid = false;    // false when no source could be read
-    bool fromOplusDriver = false;  // true when the oplus_chg driver answered
+    int fastChgType = 0;           // ChargeTechnology enum value
+    int fastCharge = 0;            // 1 when fast charging (>= 15 W) is active
+    int watts = 0;                 // reported charging power in watts (0, 15, 25+)
+    bool pumpEngaged = false;      // true when PCA9468 direct-charge pump active
+    bool valid = false;            // true after a completed refresh
+    bool fromOplusDriver = false;  // true when oplus_chg driver answered
 };
 
-// The sysfs nodes the detector reads.  Defaults are the real device paths;
-// the struct exists so a test can point the detector at fixture files.
+// The sysfs nodes the detector reads. Defaults are verified A52s SM7325 paths;
+// fields may be overridden to point at fixture files during host/device tests.
 struct FastChargeNodes {
-    const char* oplusChargeTechnology = nullptr;  // nullptr -> use the default
+    const char* oplusChargeTechnology = nullptr;
     const char* oplusFastCharge = nullptr;
     const char* oplusPpschgPower = nullptr;
     const char* powerSupplyChargeTechnology = nullptr;
@@ -50,6 +43,17 @@ struct FastChargeNodes {
     const char* pumpExpress = nullptr;
     const char* adapterCapacity = nullptr;
     const char* fastChgIndicator = nullptr;
+
+    // Verified Samsung A52s SM7325 nodes:
+    const char* hvChargerStatus = nullptr;
+    const char* directChargingStatus = nullptr;
+    const char* chargingType = nullptr;
+    const char* dcVbus = nullptr;
+    const char* directChargingIin = nullptr;
+    const char* acOnline = nullptr;
+    const char* usbOnline = nullptr;
+    const char* wirelessOnline = nullptr;
+    const char* batteryStatus = nullptr;
 };
 
 class FastChargeDetector {
@@ -70,18 +74,17 @@ public:
     FastChargeState state() const;
 
     // "VOOC" -> 1, "SVOOC" -> 2, "PD" -> 3, "QC" -> 4, "PPS" -> 5, "UFCS" -> 6.
-    // Names and ids match the vendor charger driver's technology table.
     static int technologyFromName(const std::string& name);
     static const char* technologyName(int id);
 
-    // Exposed for the host-side test harness.
+    // Exposed for host and device unit tests.
     static int classifyWatts(int watts);
 
 private:
     bool readOplusDriver(FastChargeState* state) const;
-    bool readTranCharger(FastChargeState* state) const;
+    bool readFixtureWatts(FastChargeState* state) const;
+    bool readSamsungCharger(FastChargeState* state) const;
 
-    // The resolved node paths: the defaults, or the test's overrides.
     std::string mOplusChargeTechnology;
     std::string mOplusFastCharge;
     std::string mOplusPpschgPower;
@@ -89,7 +92,15 @@ private:
     std::string mPowerSupplyFastCharge;
     std::string mPumpExpress;
     std::string mAdapterCapacity;
-    std::string mFastChgIndicator;
+    std::string mHvChargerStatus;
+    std::string mDirectChargingStatus;
+    std::string mChargingType;
+    std::string mDcVbus;
+    std::string mDirectChargingIin;
+    std::string mAcOnline;
+    std::string mUsbOnline;
+    std::string mWirelessOnline;
+    std::string mBatteryStatus;
 
     mutable std::mutex mLock;
     FastChargeState mState;

@@ -1,6 +1,7 @@
 #include "charger/NodeControl.h"
 
 #include <fstream>
+#include <string>
 
 namespace vendor {
 namespace oplus {
@@ -31,9 +32,11 @@ bool NodeControl::readStr(std::string* out) const {
         return false;
     }
     std::string value;
-    in >> value;
-    if (in.fail()) {
+    if (!std::getline(in, value)) {
         return false;
+    }
+    while (!value.empty() && (value.back() == '\r' || value.back() == '\n')) {
+        value.pop_back();
     }
     *out = value;
     return true;

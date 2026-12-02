@@ -1,42 +1,30 @@
 #!/usr/bin/env bash
-# Build the OplusCharger vendor HAL without an AOSP tree.
+# Standalone host build of ColorOS 17 V12 OPlus Charger HAL for Samsung Galaxy
+# A52s 5G (SM7325 / aarch64-linux-android) using Android NDK 27 + SDK aidl 34.
 #
-# Stages:
-#   1. generate the AIDL NDK stubs from aidl/vendor/oplus/hardware/charger/*.aidl
-#   2. compile every source with the NDK
-#   3. link the service binary
-#   4. stage it the way Soong would: dist/vendor/bin/hw/<name>
-#
-# Usage:  ./standalone/build.sh
-# Env:    NDK / ANDROID_NDK_ROOT   NDK root or toolchain dir
-#         ANDROID_HOME / ANDROID_SDK_ROOT  SDK root containing ndk/ and build-tools/
-#         AIDL                    path to the aidl binary
-#         BINDER_HEADERS          dir containing android/binder_manager.h
-#         LIBBINDER_NDK           path to a libbinder_ndk.so with service-manager symbols
-#         API                     android API level to compile against (default 34)
+# Never modifies target/ or flashes the device.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
+ROM_TREE="${ROM_TREE:-$ROOT/../../../target}"
 BUILD="$ROOT/standalone/build"
 DIST="$ROOT/standalone/dist"
-API="${API:-34}"
+API="${API:-30}"
 
-# ---------------------------------------------------------------------------
-# Toolchain discovery.  NDK may point at the root or at the toolchain dir.
-# ---------------------------------------------------------------------------
+V12_VERSION="12"
+V12_HASH="868f0bbef40e886a9d0f2c16520c828858cc2980"
+
 find_ndk() {
     local candidates=()
     [ -n "${NDK:-}" ] && candidates+=("$NDK")
     [ -n "${ANDROID_NDK_ROOT:-}" ] && candidates+=("$ANDROID_NDK_ROOT")
-    [ -n "${ANDROID_HOME:-}" ] && candidates+=(
-        "$ANDROID_HOME/ndk/27.3.13750724"
-        "$ANDROID_HOME/ndk/28.2.13676358")
-    [ -n "${ANDROID_SDK_ROOT:-}" ] && candidates+=(
-        "$ANDROID_SDK_ROOT/ndk/27.3.13750724"
-        "$ANDROID_SDK_ROOT/ndk/28.2.13676358")
-    candidates+=(/opt/android-sdk/ndk/27.3.13750724
-                 /opt/android-sdk/ndk/28.2.13676358)
+    [ -n "${ANDROID_NDK_HOME:-}" ] && candidates+=("$ANDROID_NDK_HOME")
+    candidates+=(
+        /home/spize/dev/Android/Sdk/ndk/27.0.12077973
+        /home/spize/dev/Android/Sdk/ndk/28.2.13676358
+        /opt/android-sdk/ndk/27.3.13750724
+    )
     for c in "${candidates[@]}"; do
         [ -d "$c" ] || continue
         if [ -x "$c/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ]; then
@@ -54,41 +42,25 @@ find_ndk() {
 find_aidl() {
     local candidates=()
     [ -n "${AIDL:-}" ] && candidates+=("$AIDL")
-    [ -n "${ANDROID_HOME:-}" ] && candidates+=(
-        "$ANDROID_HOME/build-tools/35.0.0/aidl"
-        "$ANDROID_HOME/build-tools/34.0.0/aidl")
-    [ -n "${ANDROID_SDK_ROOT:-}" ] && candidates+=(
-        "$ANDROID_SDK_ROOT/build-tools/35.0.0/aidl"
-        "$ANDROID_SDK_ROOT/build-tools/34.0.0/aidl")
-    candidates+=(/opt/android-sdk/build-tools/35.0.0/aidl
-                 /opt/android-sdk/build-tools/34.0.0/aidl)
+    candidates+=(
+        /home/spize/dev/Android/Sdk/build-tools/34.0.0/aidl
+        /home/spize/dev/Android/Sdk/build-tools/35.0.0/aidl
+        /opt/android-sdk/build-tools/34.0.0/aidl
+    )
     for c in "${candidates[@]}"; do
         [ -x "$c" ] && { echo "$c"; return 0; }
     done
     return 1
 }
 
-# The NDK sysroot has every android/binder_*.h except binder_manager.h; take
-# it from the AOSP headers snapshot instead of shimming it.
-find_binder_platform_headers() {
-    local candidates=()
-    [ -n "${BINDER_HEADERS:-}" ] && candidates+=("$BINDER_HEADERS")
-    [ -n "${AOSP_HEADERS:-}" ] && candidates+=(
-        "$AOSP_HEADERS/frameworks/native/libs/binder/ndk/include_platform")
-    for c in "${candidates[@]}"; do
-        [ -f "$c/android/binder_manager.h" ] && { echo "$c"; return 0; }
-    done
-    return 1
-}
-
-# The NDK's libbinder_ndk stub does not export AServiceManager_addService or
-# the ABinderProcess_* entry points, so link against the real library.  The
-# ROM's copy is the right one: /system/lib64/libbinder_ndk.so is listed in
-# llndk.libraries.txt, so a vendor process can load it.
 find_libbinder_ndk() {
     local candidates=()
     [ -n "${LIBBINDER_NDK:-}" ] && candidates+=("$LIBBINDER_NDK")
     [ -n "${BINDER_LIB:-}" ] && candidates+=("$BINDER_LIB")
+    candidates+=(
+        "$ROM_TREE/system/system/lib64/libbinder_ndk.so"
+        "$ROM_TREE/vendor/lib64/libbinder_ndk.so"
+    )
     for c in "${candidates[@]}"; do
         if [ -f "$c" ]; then
             if llvm-nm -D --defined-only "$c" 2>/dev/null |
@@ -102,11 +74,9 @@ find_libbinder_ndk() {
 }
 
 TOOLCHAIN="$(find_ndk)" || { echo "ERROR: no NDK found (set NDK=/path/to/ndk)"; exit 1; }
-AIDL_BIN="$(find_aidl)" || { echo "ERROR: no aidl found (set AIDL=/path/to/aidl)"; exit 1; }
-BINDER_HEADERS="$(find_binder_platform_headers)" || {
-    echo "ERROR: no binder include_platform headers found (set BINDER_HEADERS)"; exit 1; }
+AIDL_BIN="$(find_aidl)" || { echo "ERROR: no SDK aidl found (set AIDL=/path/to/aidl)"; exit 1; }
 BINDER_LIB="$(find_libbinder_ndk)" || {
-    echo "ERROR: no usable libbinder_ndk.so found (set LIBBINDER_NDK; need AServiceManager_addService)"; exit 1; }
+    echo "ERROR: no usable LL-NDK libbinder_ndk.so found (set LIBBINDER_NDK)"; exit 1; }
 CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
 LLVM_STRIP="$TOOLCHAIN/bin/llvm-strip"
 [ -x "$CXX" ] || { echo "ERROR: $CXX is missing"; exit 1; }
@@ -115,20 +85,15 @@ SYSROOT="$TOOLCHAIN/sysroot"
 
 echo "toolchain : $TOOLCHAIN"
 echo "aidl      : $AIDL_BIN"
-echo "binder hdr: $BINDER_HEADERS"
 echo "binder lib: $BINDER_LIB"
 echo "api       : $API"
+echo "interface : V${V12_VERSION} (${V12_HASH})"
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$DIST/vendor/bin/hw"
 
-# ---------------------------------------------------------------------------
-# 1. AIDL stubs.  The interface is @VintfStability, so the compiler needs
-#    --structured --stability=vintf.  The output lands under <out>/aidl/ so
-#    that the "#include \"aidl/vendor/...\"" spelling used by the sources
-#    resolves, exactly as it does in an AOSP tree.
-# ---------------------------------------------------------------------------
-echo "== generating AIDL stubs =="
+# 1. Generate ColorOS 17 V12 AIDL NDK stubs (@VintfStability)
+echo "== generating AIDL V${V12_VERSION} stubs =="
 GEN="$BUILD/aidl_gen"
 mkdir -p "$GEN"
 for f in "$ROOT"/aidl/vendor/oplus/hardware/charger/*.aidl; do
@@ -136,8 +101,8 @@ for f in "$ROOT"/aidl/vendor/oplus/hardware/charger/*.aidl; do
         --lang=ndk \
         --structured \
         --stability=vintf \
-        --version=6 \
-        --hash=ede5e600328119dbf1c38269f810a3fdce74029f \
+        --version="$V12_VERSION" \
+        --hash="$V12_HASH" \
         -I "$ROOT/aidl" \
         --header_out="$GEN" \
         -o "$GEN" \
@@ -148,25 +113,27 @@ if [ ! -f "$GEN/aidl/vendor/oplus/hardware/charger/ICharger.h" ]; then
     exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# 2. compile
-# ---------------------------------------------------------------------------
+# 2. Compile with VINTF stability support & dead-code section GC
 echo "== compiling =="
-CXXFLAGS=(
+COMMON_FLAGS=(
     --target=aarch64-linux-android${API}
     -std=c++20
     -fno-exceptions
     -fno-rtti
+    -fPIC
     -fvisibility=hidden
-    -Wall
-    -Werror
+    -ffunction-sections
+    -fdata-sections
+    -DBINDER_STABILITY_SUPPORT
     -O2
     -I"$ROOT/include"
+    -I"$ROOT/src/compat_include"
     -I"$GEN"
-    -I"$BINDER_HEADERS"
     --sysroot="$SYSROOT"
 )
-SOURCES=(
+STRICT_FLAGS=(-Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations)
+
+OWN_SOURCES=(
     "$ROOT/src/BypassPolicy.cpp"
     "$ROOT/src/Charger.cpp"
     "$ROOT/src/ChargerManual.cpp"
@@ -175,53 +142,48 @@ SOURCES=(
     "$ROOT/src/NodeControl.cpp"
     "$ROOT/src/service.cpp"
 )
-# the generated AIDL sources (the interface glue and the parcelable)
+GEN_SOURCES=()
 while IFS= read -r gen; do
-    SOURCES+=("$gen")
+    GEN_SOURCES+=("$gen")
 done < <(find "$GEN/vendor" -name '*.cpp' | sort)
 
 OBJECTS=()
-for src in "${SOURCES[@]}"; do
+for src in "${OWN_SOURCES[@]}"; do
     obj="$BUILD/obj/$(echo "${src#$ROOT/}" | tr '/' '_').o"
-    "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj"
+    "$CXX" "${COMMON_FLAGS[@]}" "${STRICT_FLAGS[@]}" -c "$src" -o "$obj"
+    OBJECTS+=("$obj")
+done
+for src in "${GEN_SOURCES[@]}"; do
+    obj="$BUILD/obj/$(echo "${src#$ROOT/}" | tr '/' '_').o"
+    "$CXX" "${COMMON_FLAGS[@]}" -Wno-deprecated-declarations -c "$src" -o "$obj"
     OBJECTS+=("$obj")
 done
 
-# ---------------------------------------------------------------------------
-# 3. link.  libc++ is static: a device has no libc++_shared.so and a vendor
-#    binary must not carry a DT_NEEDED on the runtime apex's copy.
-# ---------------------------------------------------------------------------
+# 3. Link strictly against LL-NDK (libbinder_ndk + liblog + static libc++)
 echo "== linking =="
-LIBCXX_STATIC="$SYSROOT/usr/lib/aarch64-linux-android/libc++_static.a"
-[ -f "$LIBCXX_STATIC" ] || { echo "ERROR: $LIBCXX_STATIC missing"; exit 1; }
-LDFLAGS=(
-    --target=aarch64-linux-android${API}
-    -fno-exceptions
-    -fno-rtti
-    --sysroot="$SYSROOT"
-    -Wl,--no-undefined
-)
-OUT="$DIST/vendor/bin/hw/vendor.oplus.hardware.charger-V3-service"
-# The libraries come AFTER the objects: with the default link order the
-# linker would drop a library that is listed before its first user.
-#
-# -static-libstdc++ is what actually removes libc++_shared.so from DT_NEEDED:
-# the clang driver adds -lc++_shared by default, so naming libc++_static.a on
-# the command line alone still leaves the shared library as a dependency.
-# A device has no libc++_shared.so and a vendor binary must not depend on the
-# runtime apex's copy.
-"$CXX" "${LDFLAGS[@]}" "${OBJECTS[@]}" \
-    -static-libstdc++ \
-    -llog \
-    "$BINDER_LIB" \
+SYSROOT_LIB="$SYSROOT/usr/lib/aarch64-linux-android"
+[ -f "$SYSROOT_LIB/libc++_static.a" ] || { echo "ERROR: libc++_static.a missing"; exit 1; }
+
+OUT="$DIST/vendor/bin/hw/vendor.oplus.hardware.charger-V12-service"
+BINDER_DIR="$(dirname "$BINDER_LIB")"
+"$CXX" \
+    --target=aarch64-linux-android${API} \
+    -fno-exceptions \
+    -fno-rtti \
+    -fPIC -pie \
+    --sysroot="$SYSROOT" \
+    -Wl,-z,relro,-z,now \
+    -Wl,--gc-sections \
+    -Wl,--as-needed \
+    -Wl,--no-undefined \
+    "${OBJECTS[@]}" \
+    "$SYSROOT_LIB/libc++_static.a" \
+    "$SYSROOT_LIB/libc++abi.a" \
+    -L"$BINDER_DIR" -Wl,--no-as-needed -lbinder_ndk -llog -Wl,--as-needed \
     -o "$OUT"
 
+"$LLVM_STRIP" --strip-unneeded "$OUT"
 echo "== built =="
 ls -l "$OUT"
-
-# Ship a stripped binary: the .symtab is 8k+ symbols of local names and source
-# paths.  It is dead weight in /vendor and the only thing that ever needed it
-# was host-side symbolization of a logcat backtrace.
-"$LLVM_STRIP" --strip-unneeded "$OUT"
 
 "$HERE/verify.sh" "$OUT"

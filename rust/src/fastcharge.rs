@@ -1,20 +1,12 @@
-// fastcharge.rs - fast-charge / SuperVOOC classification.
+// fastcharge.rs - Samsung Galaxy A52s 5G (SM7325) fast-charge classification.
 //
-// A direct implementation of src/FastChargeDetector.cpp. When the kernel
-// oplus_chg driver publishes charge technology and power in sysfs, those
-// values are used. Otherwise the watt thresholds below are applied here.
-//
-//   >= 45 W -> SuperVOOC (charge technology SVOOC, id 2)
-//   >= 33 W -> fast charge (charge technology VOOC, id 1)
-//   <  33 W -> normal
-//
-// The watts decide the charge technology. The pump state is a separate signal,
-// reported on its own; it does not gate the classification.
+//   >= 25 W -> SuperVOOC (SVOOC, id 2 — 25W PPS PCA9468 Super Fast Charging)
+//   >= 15 W -> VOOC      (VOOC,  id 1 — 15W AFC / QC / 9V PD Fast Charging)
+//   <  15 W -> UNKNOWN   (id 0 — standard 5V USB / TA)
 
-use crate::constants::{self, ChargeTechnology, K_READ_ERROR};
+use crate::constants::{self, a52s, ChargeTechnology, K_READ_ERROR};
+use crate::nodes;
 
-// A sub-25 W reading is a stock charger baseline, not a rated adapter, so
-// it is reported as 0 and never surfaces as a charge wattage.
 fn report_watts(watts: i32) -> i32 {
     if watts <= 0 || watts == constants::K_READ_ERROR || watts == constants::K_IO_ERROR {
         return 0;
@@ -25,7 +17,16 @@ fn report_watts(watts: i32) -> i32 {
     watts
 }
 
-use crate::nodes;
+fn is_samsung_super_fast_type(t: &str) -> bool {
+    t.contains("APDO") || t.contains("PPS") || t.contains("DC") || t.contains("FPDO_DC")
+}
+
+fn is_samsung_hv_fast_type(t: &str) -> bool {
+    matches!(
+        t,
+        "AFC" | "QC20" | "QC30" | "PD" | "PDIC" | "PD_HIGH" | "HV_MAINS" | "HV_PREPARE_MAINS" | "HV_ERR"
+    ) || t.starts_with("HV_")
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FastChargeState {
@@ -43,11 +44,11 @@ pub struct FastChargeDetector {
     oplus_ppschg_power: String,
     power_supply_charge_technology: String,
     power_supply_fast_charge: String,
-    pump_express: String,
-    adapter_capacity: String,
-    // mFastChgIndicator in the C++ version: assigned in the ctor, never read.
-    #[allow(dead_code)]
-    fast_chg_indicator: String,
+    pump_express: Option<String>,
+    adapter_capacity: Option<String>,
+    hv_charger_status: String,
+    direct_charging_status: String,
+    charging_type: String,
     state: FastChargeState,
 }
 
@@ -58,9 +59,13 @@ fn env_or(env: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+fn env_opt(env: &str) -> Option<String> {
+    std::env::var(env).ok().filter(|v| !v.is_empty())
+}
+
 fn read_int_node(path: &str) -> Option<i32> {
     let v = nodes::read_int_path(path);
-    if v == K_READ_ERROR {
+    if v == K_READ_ERROR || v == constants::K_IO_ERROR {
         None
     } else {
         Some(v)
@@ -68,16 +73,12 @@ fn read_int_node(path: &str) -> Option<i32> {
 }
 
 fn read_string_node(path: &str) -> Option<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 64];
-    let n = file.read(&mut buf).ok()?;
-    let end = n.min(63);
-    let mut s = String::from_utf8_lossy(&buf[..end]).into_owned();
-    while s.ends_with('\n') || s.ends_with('\r') {
-        s.pop();
+    let s = nodes::read_string_path(path);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
     }
-    Some(s)
 }
 
 impl Default for FastChargeDetector {
@@ -101,15 +102,17 @@ impl FastChargeDetector {
             power_supply_charge_technology:
                 "/sys/class/power_supply/battery/charge_technology".to_string(),
             power_supply_fast_charge: "/sys/class/power_supply/battery/fast_charge".to_string(),
-            pump_express: env_or("OPLUS_CHARGER_PUMP_NODE", constants::tran::PUMP_EXPRESS),
-            adapter_capacity: env_or(
-                "OPLUS_CHARGER_CAPACITY_NODE",
-                constants::tran::ADAPTER_CAPACITY,
+            pump_express: env_opt("OPLUS_CHARGER_PUMP_NODE"),
+            adapter_capacity: env_opt("OPLUS_CHARGER_CAPACITY_NODE"),
+            hv_charger_status: env_or(
+                "OPLUS_CHARGER_HV_STATUS_NODE",
+                a52s::BATTERY_HV_CHARGER_STATUS,
             ),
-            fast_chg_indicator: env_or(
-                "OPLUS_CHARGER_FAST_INDICATOR_NODE",
-                "/sys/devices/platform/charger/fast_chg_indicator",
+            direct_charging_status: env_or(
+                "OPLUS_CHARGER_DC_STATUS_NODE",
+                a52s::BATTERY_DIRECT_CHARGING_STATUS,
             ),
+            charging_type: env_or("OPLUS_CHARGER_CHG_TYPE_NODE", a52s::BATTERY_CHARGING_TYPE),
             state: FastChargeState::default(),
         }
         .tap_refresh()
@@ -130,24 +133,16 @@ impl FastChargeDetector {
         }
     }
 
-    /// Oplus charger driver present: trust it, the kernel already decided.
     fn read_oplus_driver(&self) -> Option<FastChargeState> {
         let tech = read_string_node(&self.oplus_charge_technology)
             .or_else(|| read_string_node(&self.power_supply_charge_technology))?;
-
         let fast_charge = read_int_node(&self.oplus_fast_charge)
             .or_else(|| read_int_node(&self.power_supply_fast_charge))?;
-
         let watts = read_int_node(&self.oplus_ppschg_power).unwrap_or(0);
-
         let ty = constants::technology_from_name(&tech);
         if ty == ChargeTechnology::Unknown {
-            // The oplus driver answered with a name this table does not know
-            // (or an empty node).  Reporting UNKNOWN here would hide the
-            // charger-driver reading, so let the caller fall back to it.
             return None;
         }
-
         Some(FastChargeState {
             fast_chg_type: ty as i32,
             fast_charge,
@@ -158,49 +153,83 @@ impl FastChargeDetector {
         })
     }
 
-    /// Fallback source: classify the adapter power from the charger-driver nodes.
-    fn read_tran_charger(&self) -> FastChargeState {
+    fn read_fixture_watts(&self) -> Option<FastChargeState> {
+        let cap_path = self.adapter_capacity.as_deref()?;
+        let watts = read_int_node(cap_path)?;
+        let pump = self
+            .pump_express
+            .as_deref()
+            .and_then(read_int_node)
+            .unwrap_or(0);
+        let ty = Self::classify_watts(watts);
+        let fast = i32::from(ty == ChargeTechnology::Vooc || ty == ChargeTechnology::Svooc);
+        Some(FastChargeState {
+            fast_chg_type: ty as i32,
+            fast_charge: fast,
+            watts: report_watts(watts),
+            pump_engaged: pump != 0,
+            valid: true,
+            from_oplus_driver: false,
+        })
+    }
+
+    fn read_samsung_charger(&self) -> FastChargeState {
         let mut state = FastChargeState::default();
-        let online = read_int_node("/sys/class/power_supply/charger/online");
-        if let Some(online) = online {
-            if online == 0 {
-                state.valid = true;
-                return state;
-            }
-        } else if let Some(status) = read_string_node("/sys/class/power_supply/battery/status") {
-            if status == "Discharging" || status == "Not charging" {
-                state.valid = true;
-                return state;
-            }
+        let ac = read_int_node(a52s::AC_ONLINE);
+        let usb = read_int_node(a52s::USB_ONLINE);
+        let wls = read_int_node(a52s::WIRELESS_ONLINE);
+        let have_online = ac.is_some() || usb.is_some() || wls.is_some();
+        let any_online = ac.unwrap_or(0) > 0 || usb.unwrap_or(0) > 0 || wls.unwrap_or(0) > 0;
+        let status = read_string_node(a52s::BATTERY_STATUS).unwrap_or_default();
+
+        if (have_online && !any_online) || status == "Discharging" || status == "Not charging" {
+            state.valid = true;
+            return state;
         }
 
-        let pump = read_int_node(&self.pump_express).unwrap_or(0);
+        let dc_status = read_int_node(&self.direct_charging_status).unwrap_or(0);
+        let hv_status = read_int_node(&self.hv_charger_status).unwrap_or(0);
+        let chg_type = read_string_node(&self.charging_type)
+            .or_else(|| read_string_node(a52s::BATTERY_CHG_TYPE))
+            .unwrap_or_default();
 
-        let mut watts = read_int_node(&self.adapter_capacity).unwrap_or(0);
-        if watts <= 0 {
-            watts = read_int_node("/sys/class/power_supply/tran-auto-test/ta_power").unwrap_or(0);
-        }
-
-        state.pump_engaged = pump != 0;
-        state.watts = report_watts(watts);
-        state.fast_chg_type = Self::classify_watts(watts) as i32;
-        state.fast_charge = if state.fast_chg_type == ChargeTechnology::Vooc as i32
-            || state.fast_chg_type == ChargeTechnology::Svooc as i32
+        let (watts, pump) = if dc_status > 0 || hv_status >= 2 || is_samsung_super_fast_type(&chg_type)
         {
-            1
+            let dc_vbus = read_int_node(a52s::BATTERY_DC_VBUS).unwrap_or(0) as i64;
+            let dc_iin = read_int_node(a52s::BATTERY_DIRECT_CHARGING_IIN).unwrap_or(0) as i64;
+            let measured = if dc_vbus > 0 && dc_iin > 0 {
+                ((dc_vbus * dc_iin) / 1_000_000) as i32
+            } else {
+                0
+            };
+            (
+                measured
+                    .max(constants::K_SUPER_VOOC_WATTS)
+                    .clamp(constants::K_SUPER_VOOC_WATTS, constants::K_DEVICE_MAX_WATTS),
+                true,
+            )
+        } else if hv_status == 1 || is_samsung_hv_fast_type(&chg_type) {
+            (constants::K_FAST_CHARGE_WATTS, false)
         } else {
-            0
+            (0, false)
         };
+
+        state.pump_engaged = pump;
+        state.watts = report_watts(watts);
+        let ty = Self::classify_watts(watts);
+        state.fast_chg_type = ty as i32;
+        state.fast_charge =
+            i32::from(ty == ChargeTechnology::Vooc || ty == ChargeTechnology::Svooc);
         state.from_oplus_driver = false;
         state.valid = true;
         state
     }
 
     pub fn refresh(&mut self) {
-        let next = match self.read_oplus_driver() {
-            Some(s) => s,
-            None => self.read_tran_charger(),
-        };
+        let next = self
+            .read_oplus_driver()
+            .or_else(|| self.read_fixture_watts())
+            .unwrap_or_else(|| self.read_samsung_charger());
         self.state = next;
     }
 

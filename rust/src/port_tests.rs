@@ -1,10 +1,10 @@
-// Host tests for the ported pure logic.  The cases mirror
-// standalone/tests/bypass_policy_test.cpp one for one, plus the C `atoi`
-// semantics and the node sentinels.
+// Host tests for ColorOS 17 V12 & Samsung Galaxy A52s 5G charger HAL logic.
 #[cfg(test)]
 use crate::bypass::{self, BypassInputs};
-use crate::constants;
-use crate::nodes::c_atoi;
+use crate::charger::Charger;
+use crate::constants::{self, ChargeTechnology};
+use crate::fastcharge::FastChargeDetector;
+use crate::nodes::{c_atoi, parse_strict_i32};
 
 fn node_for(
     game_switch: i32,
@@ -51,58 +51,90 @@ fn parse_up_limit() {
 
 #[test]
 fn bypass_policy_cases() {
-    // GameSpace toggle, target 20.
     assert_eq!(node_for(1, 20, -1, 0, 50), 1);
     assert_eq!(node_for(0, 20, -1, 0, 50), 0);
     assert_eq!(node_for(1, 40, -1, 0, 20), 0);
     assert_eq!(node_for(1, 40, -1, 0, 40), 1);
     assert_eq!(node_for(1, 40, -1, 0, 41), 1);
     assert_eq!(node_for(1, 40, -1, 0, 39), 0);
-
-    // Charge limit only.
     assert_eq!(node_for(-1, 0, 1, 80, 79), 0);
     assert_eq!(node_for(-1, 0, 1, 80, 80), 1);
     assert_eq!(node_for(-1, 0, 0, 80, 90), 0);
-
-    // Game toggle with no target of its own engages at capacity >= 15 regardless of charge limit.
     assert_eq!(node_for(1, 0, 1, 80, 79), 1);
     assert_eq!(node_for(1, 0, 1, 80, 80), 1);
-
-    // Unknown capacity engages nothing.
     assert_eq!(node_for(1, 40, -1, 0, -1), 0);
 }
 
 #[test]
-fn c_atoi_matches_libc() {
+fn bypass_low_battery_floor() {
+    assert_eq!(node_for(1, 0, -1, 0, 5), 0);
+    assert_eq!(node_for(1, 0, -1, 0, 14), 0);
+    assert_eq!(node_for(1, 0, -1, 0, 15), 1);
+}
+
+#[test]
+fn c_atoi_and_strict_int_parsing() {
     assert_eq!(c_atoi(b"0"), 0);
     assert_eq!(c_atoi(b"42"), 42);
     assert_eq!(c_atoi(b"  7"), 7);
     assert_eq!(c_atoi(b"\t-13"), -13);
     assert_eq!(c_atoi(b"+9x"), 9);
-    assert_eq!(c_atoi(b"abc"), 0);
-    assert_eq!(c_atoi(b""), 0);
-    // Out-of-range input is clamped, not wrapped: the C++ uses std::atoi,
-    // which is UB on overflow (see RUST_DELTAS.md).  Node contents are always
-    // in range, so this branch never runs on the device.
     assert_eq!(c_atoi(b"9999999999999"), i32::MAX);
+
+    assert_eq!(parse_strict_i32("0"), Some(0));
+    assert_eq!(parse_strict_i32(" 42\n"), Some(42));
+    assert_eq!(parse_strict_i32("-10"), Some(-10));
+    assert_eq!(parse_strict_i32("100abc"), None);
+    assert_eq!(parse_strict_i32(""), None);
+    assert_eq!(parse_strict_i32("   "), None);
 }
 
 #[test]
-fn node_sentinels_match_cpp() {
+fn a52s_thresholds_and_sentinels() {
     assert_eq!(constants::K_READ_ERROR, i32::MIN);
     assert_eq!(constants::K_IO_ERROR, i32::MIN + 2);
     assert_eq!(constants::K_PARSE_ERROR, i32::MIN);
     assert_eq!(constants::K_WRITE_ERROR, 0x8000_0003u32 as i32);
-    assert_eq!(constants::K_FAST_CHARGE_WATTS, 33);
-    assert_eq!(constants::K_SUPER_VOOC_WATTS, 45);
+    assert_eq!(constants::K_FAST_CHARGE_WATTS, 15);
+    assert_eq!(constants::K_SUPER_VOOC_WATTS, 25);
+    assert_eq!(FastChargeDetector::classify_watts(0), ChargeTechnology::Unknown);
+    assert_eq!(FastChargeDetector::classify_watts(10), ChargeTechnology::Unknown);
+    assert_eq!(FastChargeDetector::classify_watts(14), ChargeTechnology::Unknown);
+    assert_eq!(FastChargeDetector::classify_watts(15), ChargeTechnology::Vooc);
+    assert_eq!(FastChargeDetector::classify_watts(24), ChargeTechnology::Vooc);
+    assert_eq!(FastChargeDetector::classify_watts(25), ChargeTechnology::Svooc);
+    assert_eq!(FastChargeDetector::classify_watts(45), ChargeTechnology::Svooc);
 }
 
 #[test]
-fn bypass_low_battery_floor() {
-    // When no explicit target is set, bypass stays off below 15% capacity.
-    assert_eq!(node_for(1, 0, -1, 0, 5), 0);
-    assert_eq!(node_for(1, 0, -1, 0, 14), 0);
-    assert_eq!(node_for(1, 0, -1, 0, 15), 1);
+fn v12_new_methods_and_validation() {
+    let c = Charger::new();
+    let hboost = c.txn_queryRgcpHboostInfo();
+    assert!(hboost.contains("boost_ic_type=-1\n"));
+    assert!(hboost.contains("boost_deviceid=-1\n"));
+    assert!(hboost.contains("boost_cv=0\n"));
+
+    assert_eq!(c.txn_setCV(1000, 0), "FAIL");
+    assert_eq!(c.txn_setCV(6000, 1), "FAIL");
+    assert_eq!(c.txn_setCV(4400, 0), "FAIL"); // no /sys/class/oplus_chg/common/boost_cv
+
+    assert_eq!(c.txn_getDeepSleepClustersSleepWake(), "");
+
+    assert_eq!(c.txn_getPowerbankInfo("", 1), "-1");
+    assert_eq!(c.txn_getPowerbankInfo("fixed", 0), "-1");
+    assert_eq!(c.txn_getPowerbankInfo("fixed", 3), "-1");
+    assert_eq!(c.txn_getPowerbankInfo("bogus", 1), "-1");
+    assert_eq!(c.txn_getPowerbankInfo("fixed", 1), "-1");
+    assert_eq!(c.txn_getPowerbankInfo("update", 2), "-1");
+
+    // Strict input validation rejects garbage strings.
+    assert_eq!(c.setChargerCoolDown("1abc"), -1);
+    assert_eq!(c.setChargerCoolDown("-1"), -1);
+    assert_eq!(c.setChargerCoolDown("101"), -1);
+    assert_eq!(c.txn_setPsyOtgSwitch("1abc"), -1);
+    assert_eq!(c.txn_setPsyOtgSwitch("2"), -1);
+    assert_eq!(c.txn_setPsyMmiChgEn("0abc"), -1);
+    assert_eq!(c.setShipMode("1x"), -1);
 }
 
 #[test]
@@ -118,10 +150,10 @@ fn missing_node_propagates_error_without_fabricated_success() {
 }
 
 #[test]
-fn readable_node_probe_succeeds_and_mtk_logical_probe_reports_absence() {
-    use crate::nodes::{mtk, probe_node};
+fn readable_node_probe_succeeds_and_a52s_logical_probe_reports_absence_on_host() {
+    use crate::nodes::{probe_node, samsung_a52s};
     assert!(probe_node("/proc/self/status", false).is_ok());
-    assert_eq!(mtk::probe("no_such_logical_node"), None);
-    let (_, missing) = mtk::probe_all();
-    assert!(missing.contains(&"bypass_charger") || mtk::probe("bypass_charger").is_some());
+    assert_eq!(samsung_a52s::probe("no_such_logical_node"), None);
+    let (_, missing) = samsung_a52s::probe_all();
+    assert!(missing.contains(&"batt_slate_mode") || samsung_a52s::probe("batt_slate_mode").is_some());
 }

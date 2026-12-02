@@ -97,6 +97,8 @@ fn register_charger_service() -> i32 {
         log::error("AIBinder_new failed");
         return -1;
     }
+    // Mark @VintfStability so framework clients on ColorOS 17 accept this vendor HAL.
+    unsafe { binder::AIBinder_markVintfStability(binder_obj) };
 
     let name = format!("{SERVICE_NAME}{}", service_instance());
     let cname = match CString::new(name.clone()) {
@@ -123,7 +125,10 @@ fn register_charger_service() -> i32 {
 
 fn main() {
     // SAFETY: Called once before the binder thread pool starts and takes only an integer count.
-    unsafe { binder::ABinderProcess_setThreadPoolMaxThreadCount(0) };
+    unsafe {
+        binder::ABinderProcess_setThreadPoolMaxThreadCount(4);
+        binder::ABinderProcess_startThreadPool();
+    }
 
     let status = register_charger_service();
     if status != 0 {

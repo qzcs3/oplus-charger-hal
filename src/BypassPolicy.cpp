@@ -113,12 +113,14 @@ void parseUpLimit(const std::string& value, int* state, int* percent) {
 }
 
 bool featureEngaged(bool requested, int targetPercent, int capacity) {
+    static constexpr int kMinBypassCapacity = 15;
     if (!requested) {
         return false;
     }
     if (targetPercent <= 0) {
-        // No target: the feature is on as soon as it is requested.
-        return true;
+        // Guard against starving a critically low battery when no explicit
+        // target is set (matches rust/src/bypass.rs MIN_BYPASS_CAPACITY).
+        return capacity >= kMinBypassCapacity;
     }
     if (capacity < 0) {
         // The battery percent is unknown; do not engage.
@@ -128,29 +130,21 @@ bool featureEngaged(bool requested, int targetPercent, int capacity) {
 }
 
 bool decide(const Inputs& inputs, int* nodeValue) {
-    // The two features are independent requests that share one node:
+    // The two features are independent requests that share one node
+    // (batt_slate_mode on Samsung A52s):
     //
     //   * the GameSpace toggle (setChgConfig 0x19) carries a charge target
     //     percent in its payload when the client sends one ("<pct>+switch=1").
-    //     Without a target it engages as soon as it is switched on - the
-    //     GameSpace app itself stops asking for bypass below its own target.
+    //     Without a target it engages at capacity >= 15% as soon as switched on.
     //   * the charge limit from the battery settings (setChgConfig 0x5/0xe)
     //     carries the limit percent; the node goes to 1 at and above that
     //     percent, and back to 0 below it so the battery keeps charging.
-    //
-    // A GameSpace toggle that carries no target of its own follows the charge
-    // limit: engaging it must not stop charging below the limit the user set
-    // in the battery settings.
-    // The GameSpace toggle (setChgConfig 0x19) carries a charge target
-    // percent in its payload when the client sends one ("<pct>+switch=1").
-    // When the toggle is switched on without a target (e.g. "1+switch=1"),
-    // bypass engages immediately regardless of battery capacity.
     bool gameEngaged = false;
     if (inputs.gameSwitch == 1) {
         if (inputs.gameTargetPercent > 1) {
             gameEngaged = featureEngaged(true, inputs.gameTargetPercent, inputs.capacity);
         } else {
-            gameEngaged = true;
+            gameEngaged = featureEngaged(true, 0, inputs.capacity);
         }
     }
     bool limitEngaged = featureEngaged(inputs.upLimitEnabled == 1, inputs.upLimitPercent, inputs.capacity);

@@ -27,16 +27,16 @@ pub struct TestKitResult {
     pub str: String,
 }
 
-// OS15 defaults, kept for source compatibility. Runtime answers come from M0.
-pub const INTERFACE_VERSION: i32 = m0::OS15_VERSION;
-pub const INTERFACE_HASH: &str = m0::OS15_HASH;
+// ColorOS 17 V12 defaults; runtime answers come from M0.
+pub const INTERFACE_VERSION: i32 = m0::COS17_V12_VERSION;
+pub const INTERFACE_HASH: &str = m0::COS17_V12_HASH;
 
 // android.os.IBinder.FIRST_CALL_TRANSACTION + 16777214 / + 16777213.
 const TXN_GET_INTERFACE_VERSION: u32 = 0xFFFFFF;
 const TXN_GET_INTERFACE_HASH: u32 = 0xFFFFFE;
 
 
-pub const METHOD_COUNT: usize = 130;
+pub const METHOD_COUNT: usize = 134;
 
 /// Dispatch one transaction.  Mirrors the generated C++
 /// _aidl_..._onTransact switch statement for statement.
@@ -1304,6 +1304,54 @@ pub fn dispatch(c: &Charger, code: u32, in_p: &Parcel, out_p: &mut Parcel) -> i3
             out_p.write_string(&v);
             STATUS_OK
         }
+        131 => {
+            let v = c.txn_queryRgcpHboostInfo();
+            if !out_p.write_status_ok() {
+                return STATUS_UNKNOWN_TRANSACTION;
+            }
+            out_p.write_string(&v);
+            STATUS_OK
+        }
+        132 => {
+            let a0 = match in_p.read_i32() {
+                Ok(v) => v,
+                Err(_) => return STATUS_UNKNOWN_TRANSACTION,
+            };
+            let a1 = match in_p.read_i32() {
+                Ok(v) => v,
+                Err(_) => return STATUS_UNKNOWN_TRANSACTION,
+            };
+            let v = c.txn_setCV(a0, a1);
+            if !out_p.write_status_ok() {
+                return STATUS_UNKNOWN_TRANSACTION;
+            }
+            out_p.write_string(&v);
+            STATUS_OK
+        }
+        133 => {
+            let v = c.txn_getDeepSleepClustersSleepWake();
+            if !out_p.write_status_ok() {
+                return STATUS_UNKNOWN_TRANSACTION;
+            }
+            out_p.write_string(&v);
+            STATUS_OK
+        }
+        134 => {
+            let a0 = match in_p.read_string() {
+                Ok(v) => v,
+                Err(_) => return STATUS_UNKNOWN_TRANSACTION,
+            };
+            let a1 = match in_p.read_i32() {
+                Ok(v) => v,
+                Err(_) => return STATUS_UNKNOWN_TRANSACTION,
+            };
+            let v = c.txn_getPowerbankInfo(&a0, a1);
+            if !out_p.write_status_ok() {
+                return STATUS_UNKNOWN_TRANSACTION;
+            }
+            out_p.write_string(&v);
+            STATUS_OK
+        }
         _ => STATUS_UNKNOWN_TRANSACTION,
     }
 }
@@ -1330,20 +1378,14 @@ pub fn dispatch_interface_query(code: u32, out_p: &mut Parcel) -> Option<i32> {
     }
 }
 
-/// The structured-parcelable write: a 4-byte size placeholder, the
-/// fields, then the size backpatched.  Identical to the generated
-/// testKitFeatureTestResult::writeToParcel.
+/// Structured-parcelable write matching disassembled ColorOS 17 V12
+/// testKitFeatureTestResult::writeToParcel: `str` FIRST, `ret` SECOND.
 fn write_parcelable(out_p: &mut Parcel, r: &TestKitResult) {
-    // The generated Bp reads the return with ndk::AParcel_readParcelable,
-    // which consumes a non-null marker int32 before the parcelable body
-    // (binder_parcel_utils.h: AParcel_writeParcelable writes 1 first).
-    // Omitting it makes the client read the size field as the marker and
-    // then fail with STATUS_BAD_VALUE on the size check.
     out_p.write_i32(1);
     let start = out_p.data_position();
     out_p.write_i32(0);
-    out_p.write_i32(r.ret);
     out_p.write_string(&r.str);
+    out_p.write_i32(r.ret);
     let end = out_p.data_position();
     out_p.set_data_position(start);
     out_p.write_i32(end - start);

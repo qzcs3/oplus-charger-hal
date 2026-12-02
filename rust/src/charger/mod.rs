@@ -1,13 +1,4 @@
-// charger/mod.rs - the Charger object: shared state plus the hand-written
-// methods.  The node-backed accessors are generated into accessors.rs.
-//
-// Threading: the AIDL calls arrive on the binder thread pool, the monitor
-// loop runs on its own thread, and the FastChargeDetector is shared between
-// them.  Every field that both touch is behind a Mutex, exactly as the C++
-// FastChargeDetector is.
-//
-// The txn_* names are the AIDL method names, kept verbatim so the dispatcher
-// reads next to the C++ onTransact switch it mirrors.
+// charger/mod.rs - ColorOS 17 V12 ICharger implementation for Samsung Galaxy A52s 5G.
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
@@ -17,21 +8,21 @@ use std::sync::Mutex;
 mod accessors;
 mod bridge;
 use crate::bypass::{self, BypassInputs};
-use crate::constants;
+use crate::constants::{self, a52s};
 use crate::decimal::DecimalState;
 use crate::detection::ChgDetectionCheck;
 use crate::fastcharge::FastChargeDetector;
 use crate::json_config::{self, ChgFuncFlag, UpdateInputs};
 use crate::nodes;
 use crate::props;
-use crate::txn::TestKitResult;
 use crate::testkit::KernelTest;
+use crate::txn::TestKitResult;
 
-/// The shared HAL state, mirroring struct ChargerState in ChargerManual.cpp.
 #[derive(Default)]
 pub struct ChargerState {
     pub custom_select_chg_mode: i32,
     pub smart_chg_mode: i32,
+    pub gsm_call_mode: i32,
     pub bcc_exp_status: i32,
     pub bms_heating_status: i32,
     pub bms_heating_running_status: i32,
@@ -47,25 +38,17 @@ pub struct ChargerState {
     pub chg_config: HashMap<i32, String>,
     pub usb_eye_diagram: HashMap<i32, String>,
     pub bypass: BypassInputs,
-    /// MMI factory-mode charging disable (setPsyMmiChgEn).  A request on the
-    /// bypass node, kept out of the policy Inputs and folded into the
-    /// decision by apply_bypass_policy.
     pub mmi_charging_disabled: i32,
 }
 
-
-/// sOtgSwitchState in Charger.cpp: the last value written through
-/// setPsyOtgSwitch, used when the node cannot be read back.
 static OTG_SWITCH_STATE: AtomicI32 = AtomicI32::new(0);
 
 pub struct Charger {
     pub(crate) state: Mutex<ChargerState>,
     fast_charge: Mutex<FastChargeDetector>,
-    // Mirrors mDetection in Charger.h, which the C++ implementation constructs and
-    // resets but never queries; the Rust monitor drives the netlink socket
-    // directly in monitor.rs, so this stays unused.
     #[allow(dead_code)]
     detection: Mutex<ChgDetectionCheck>,
+    #[allow(dead_code)]
     decimal: Mutex<DecimalState>,
     running: std::sync::atomic::AtomicBool,
 }
@@ -78,9 +61,6 @@ impl Default for Charger {
 
 impl Charger {
     pub fn new() -> Self {
-        if Self::bypass_charge_supported() {
-            props::set_bypass_support_prop(1);
-        }
         Self {
             state: Mutex::new(ChargerState::default()),
             fast_charge: Mutex::new(FastChargeDetector::new()),
@@ -99,11 +79,8 @@ impl Charger {
     }
 
     pub(crate) fn lock_state(&self) -> std::sync::MutexGuard<'_, ChargerState> {
-        // A poisoned lock still holds valid state; the HAL must not panic.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    // ---- shared helpers -------------------------------------------------
 
     pub(crate) fn read_int_path(path: &str) -> i32 {
         nodes::read_int_path(path)
@@ -115,6 +92,20 @@ impl Charger {
 
     pub(crate) fn write_string_path(path: &str, value: &str) -> bool {
         nodes::write_string_path(path, value)
+    }
+
+    pub(crate) fn bypass_node_path() -> String {
+        std::env::var("OPLUS_CHARGER_BYPASS_NODE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| a52s::BATTERY_SLATE_MODE.to_string())
+    }
+
+    fn passthrough_node_path() -> String {
+        std::env::var("OPLUS_CHARGER_PASSTHROUGH_NODE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| a52s::BATTERY_PASS_THROUGH.to_string())
     }
 
     fn append_int(out: &mut String, key: &str, value: i32) {
@@ -137,17 +128,12 @@ impl Charger {
         }
     }
 
-    /// The monitor loop needs this from outside the Charger impl.
     pub(crate) fn fast_charge_refresh_pub(&self) {
         self.fast_charge_refresh();
     }
 
-    /// resetDecimalState(): the ramp restarts on every power transition.
-    pub(crate) fn decimal_reset(&self) {
-        self.decimal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
+    pub(crate) fn fast_charge_watts_pub(&self) -> i32 {
+        self.fast_charge_watts()
     }
 
     fn fast_charge_fast(&self) -> i32 {
@@ -179,29 +165,35 @@ impl Charger {
     }
 
     fn external_charge_technology(&self) -> i32 {
-        let internal = if self.fast_charge.lock().is_ok() {
-            self.fast_charge_type()
-        } else {
-            constants::ChargeTechnology::Unknown
-        };
-        constants::to_external_charge_technology(internal)
+        constants::to_external_charge_technology(self.fast_charge_type())
     }
 
-    // ---- the bypass node ------------------------------------------------
+    fn is_power_online() -> bool {
+        nodes::clamp0(Self::read_int_path(a52s::AC_ONLINE)) > 0
+            || nodes::clamp0(Self::read_int_path(a52s::USB_ONLINE)) > 0
+            || nodes::clamp0(Self::read_int_path(a52s::WIRELESS_ONLINE)) > 0
+    }
 
-    /// Re-derives the bypass node from the live requests.  Returns the value
-    /// it decided on, or -1 when nothing is requesting bypass and the node
-    /// must be left alone.
+    fn read_charge_time_remaining_minutes() -> i32 {
+        if Self::read_string_path(a52s::BATTERY_STATUS) != "Charging" {
+            return -1;
+        }
+        let sec = Self::read_int_path(a52s::BATTERY_TIME_TO_FULL_NOW);
+        if nodes::is_error(sec) || sec <= 0 {
+            return -1;
+        }
+        (sec + 59) / 60
+    }
+
     pub(crate) fn apply_bypass_policy(&self, force: bool) -> i32 {
         let any_request;
         let value;
+        let game_active;
         {
             let mut st = self.lock_state();
-            st.bypass.capacity =
-                Self::read_int_path("/sys/class/power_supply/battery/capacity");
+            st.bypass.capacity = Self::read_int_path(a52s::BATTERY_CAPACITY);
             let mut v = 0;
             let any = bypass::decide(&st.bypass, &mut v);
-            // The MMI factory-mode disable is a request on the same node.
             if st.mmi_charging_disabled != 0 {
                 any_request = true;
                 value = 1;
@@ -209,62 +201,40 @@ impl Charger {
                 any_request = any;
                 value = v;
             }
+            game_active = st.bypass.game_switch == 1 && value == 1;
         }
         if !any_request && !force {
             return -1;
         }
         let node = value.to_string();
-        Self::write_string_path(constants::tran::BYPASS_CHARGER, &node);
-        props::set_bypass_prop(value);
+        Self::write_string_path(&Self::bypass_node_path(), &node);
+        if game_active && nodes::clamp0(Self::read_int_path(a52s::BATTERY_DIRECT_CHARGING_STATUS)) > 0
+        {
+            Self::write_string_path(&Self::passthrough_node_path(), "1");
+        } else if value == 0 {
+            Self::write_string_path(&Self::passthrough_node_path(), "0");
+        }
         value
     }
 
-    /// The bypass-charge state, /sys/devices/platform/charger/bypass_charger.
-    /// The node is the source of truth.
     fn bypass_charge_status() -> i32 {
-        let value = Self::read_int_path(constants::tran::BYPASS_CHARGER);
+        let value = Self::read_int_path(&Self::bypass_node_path());
         if nodes::is_error(value) {
             return props::is_bypass_prop_enabled() as i32;
         }
-        value
+        i32::from(value != 0)
     }
 
     fn bypass_charge_supported() -> bool {
-        let supported = nodes::node_exists(constants::tran::BYPASS_CHARGER);
-        if supported {
-            props::set_bypass_support_prop(1);
-        }
-        supported
-    }
-
-    /// The charger driver only accepts a bare 0 or 1 on the bypass node,
-    /// but the Oplus callers pass "1+switch=1".  Take the leading integer.
-    // Mirrors the static bypassNodeValue in ChargerManual.cpp, which also has
-    // no callers upstream; kept so the transcription diff stays 1:1.
-    #[allow(dead_code)]
-    fn bypass_node_value(value: &str) -> String {
-        let end = value
-            .bytes()
-            .position(|b| !b.is_ascii_digit())
-            .unwrap_or(value.len());
-        if end == 0 {
-            return String::new();
-        }
-        value[..end].to_string()
-    }
-
-    pub(crate) fn trigger_battery_update(&self, force: bool) {
-        crate::monitor::trigger_battery_update(force);
+        nodes::node_exists(&Self::bypass_node_path())
     }
 }
 
 // ---------------------------------------------------------------------------
-// The 130 AIDL methods.
+// The 134 ColorOS 17 V12 AIDL methods.
 // ---------------------------------------------------------------------------
 
 impl Charger {
-    // --- fast charge ------------------------------------------------------
-
     pub(crate) fn txn_getFastCharge(&self) -> i32 {
         self.fast_charge_refresh();
         self.fast_charge_fast()
@@ -272,11 +242,7 @@ impl Charger {
 
     pub(crate) fn txn_getPsyFastChgType(&self) -> i32 {
         self.fast_charge_refresh();
-        if self.fast_charge.lock().is_ok() {
-            self.fast_charge_type() as i32
-        } else {
-            constants::ChargeTechnology::Unknown as i32
-        }
+        self.fast_charge_type() as i32
     }
 
     pub(crate) fn txn_getPsyChargeTech(&self) -> i32 {
@@ -284,27 +250,10 @@ impl Charger {
         self.external_charge_technology()
     }
 
-    // Reads voocchg_ing, and when the wireless driver
-    // holds the status the cached value is returned instead.
     pub(crate) fn txn_getBattVoocChgIng(&self) -> i32 {
-        let mut value = Self::read_int_path("/sys/devices/platform/charger/fast_chg_indicator");
-        if nodes::is_error(value) {
-            value = Self::read_int_path("/sys/class/oplus_chg/battery/voocchg_ing");
-            if nodes::is_error(value) {
-                value = Self::read_int_path("/sys/devices/platform/charger/fast_chg_indicator");
-            }
-        }
-        if nodes::is_error(value) {
-            value = if self.fast_charge_type() == constants::ChargeTechnology::Svooc {
-                1
-            } else {
-                0
-            };
-        }
-        value
+        self.fast_charge_refresh();
+        i32::from(self.fast_charge_type() == constants::ChargeTechnology::Svooc)
     }
-
-    // --- member state -----------------------------------------------------
 
     pub(crate) fn txn_getCustomSelectChgMode(&self) -> i32 {
         self.lock_state().custom_select_chg_mode
@@ -312,8 +261,6 @@ impl Charger {
 
     pub(crate) fn txn_setCustomSelectChgMode(&self, a0: i32, a1: bool) -> i32 {
         self.lock_state().custom_select_chg_mode = if a1 { a0 } else { 0 };
-        // A custom charge mode selection is a charging-mode switch, not a
-        // bypass request: it must not latch the bypass node on its own.
         0
     }
 
@@ -355,29 +302,25 @@ impl Charger {
         self.lock_state().screen_status = a0;
         if a0 == 1 {
             self.fast_charge_refresh();
-            self.trigger_battery_update(false);
         }
         0
     }
 
     pub(crate) fn txn_setChgRusConfig(&self, a0: &str) -> i32 {
-        self.lock_state().chg_rus_config = c_atoi(a0.as_bytes());
+        self.lock_state().chg_rus_config = nodes::parse_strict_i32(a0).unwrap_or(0);
         0
     }
 
     pub(crate) fn txn_setWlsThirdPartitionInfo(&self, a0: &str) -> i32 {
-        self.lock_state().wls_third_partition_info = c_atoi(a0.as_bytes());
+        self.lock_state().wls_third_partition_info = nodes::parse_strict_i32(a0).unwrap_or(0);
         0
     }
 
-
-    // --- SOH --------------------------------------------------------------
-
     pub(crate) fn txn_getUIsohValue(&self) -> i32 {
-        let mut soh = Self::read_int_path("/sys/devices/platform/charger/battery_health_percent");
+        let mut soh = Self::read_int_path(a52s::BATTERY_FG_ASOC);
         if soh <= 0 || soh > 100 || nodes::is_error(soh) {
             let cached = self.lock_state().ui_soh_value;
-            soh = if cached > 0 { cached } else { 100 };
+            soh = if (1..=100).contains(&cached) { cached } else { 100 };
         }
         soh
     }
@@ -398,48 +341,28 @@ impl Charger {
         out
     }
 
-
     pub(crate) fn txn_healthd_update_ui_soc_decimal(&self) -> String {
         self.fast_charge_refresh();
-
-        let mut capacity = Self::read_int_path("/sys/class/power_supply/battery/capacity");
-        if capacity <= 0 || capacity > 100 || nodes::is_error(capacity) {
-            capacity = Self::read_int_path("/sys/class/power_supply/tran-auto-test/capacity");
-        }
-        if capacity <= 0 || nodes::is_error(capacity) {
+        let mut capacity = Self::read_int_path(a52s::BATTERY_CAPACITY);
+        if capacity < 0 || capacity > 100 || nodes::is_error(capacity) {
             capacity = 50;
         }
-        if capacity >= 100 {
-            capacity = 99;
-        }
+        let raw_soc = Self::read_int_path(a52s::BATTERY_RAW_SOC);
+        let status = Self::read_string_path(a52s::BATTERY_STATUS);
+        let charging = status == "Charging" && Self::is_power_online();
 
-        let is_super_vooc = self.fast_charge_type() == constants::ChargeTechnology::Svooc;
-        let mut online = Self::read_int_path("/sys/class/power_supply/charger/online");
-        if nodes::is_error(online) {
-            online = 1;
-        }
-        let mut status = Self::read_string_path("/sys/class/power_supply/battery/status");
-        while status.ends_with('\n') || status.ends_with('\r') || status.ends_with(' ') {
-            status.pop();
-        }
-        let is_discharging = online == 0 && (status == "Discharging" || status == "Not charging");
-
-        let mut dec = self.decimal.lock().unwrap_or_else(|e| e.into_inner());
-        if is_discharging || online == 0 || !is_super_vooc {
-            dec.reset();
+        if !charging || capacity >= 100 || nodes::is_error(raw_soc) || !(0..=10000).contains(&raw_soc)
+        {
             let val = capacity * 100;
             return format!("{val},{val}");
         }
-
-        let (start_dec, end_dec) = dec.step();
-        let start_val = capacity * 100 + start_dec;
-        let end_val = capacity * 100 + end_dec;
-        format!("{start_val},{end_val}")
+        let lo = capacity * 100;
+        let hi = lo + 99;
+        let clamped = raw_soc.clamp(lo, hi);
+        let next = (clamped + 1).min(hi);
+        format!("{clamped},{next}")
     }
 
-    // --- /dev/oplus_chg ---------------------------------------------------
-
-    // open("/dev/oplus_chg"), read 255 bytes, close.
     pub(crate) fn txn_getChargerControl(&self) -> String {
         use std::io::Read;
         let mut file = match std::fs::File::open("/dev/oplus_chg") {
@@ -451,8 +374,7 @@ impl Charger {
             Ok(n) => n,
             Err(_) => return String::new(),
         };
-        let end = n.min(255);
-        String::from_utf8_lossy(&buf[..end]).into_owned()
+        String::from_utf8_lossy(&buf[..n.min(255)]).into_owned()
     }
 
     pub(crate) fn txn_setChargerControl(&self, a0: &str) -> i32 {
@@ -460,10 +382,7 @@ impl Charger {
             return -1;
         }
         use std::io::Write;
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/oplus_chg")
-        {
+        let mut file = match std::fs::OpenOptions::new().write(true).open("/dev/oplus_chg") {
             Ok(f) => f,
             Err(_) => return constants::K_READ_ERROR,
         };
@@ -473,12 +392,8 @@ impl Charger {
         }
     }
 
-    // snprintf into 32 bytes, write to soc_ajust with
-    // the NUL terminator included.
     pub(crate) fn txn_nightstandby(&self, a0: i32) -> i32 {
-        let buf = format!("{a0}");
-        let payload = format!("{buf}\0");
-        let bytes = payload.as_bytes();
+        let payload = format!("{a0}\0");
         let opened = std::fs::OpenOptions::new()
             .write(true)
             .open("/sys/class/power_supply/battery/soc_ajust")
@@ -494,24 +409,21 @@ impl Charger {
             Some(f) => f,
             None => return constants::K_READ_ERROR,
         };
-        match file.write(bytes) {
+        match file.write(payload.as_bytes()) {
             Ok(n) => n as i32,
             Err(_) => constants::K_WRITE_ERROR,
         }
     }
 
-    // --- charger config ---------------------------------------------------
-
-    /// Collect the live values for the OS16 flag-30 batch and hand them to
-    /// the pure codec in `json_config.rs`. Node access stays in this module;
-    /// key names, order and formatting live only in the codec.
     fn build_update_json(&self) -> String {
         let watts = self.fast_charge_watts();
+        let pps_charging = self.getBattPPSChgIng();
         let inputs = UpdateInputs {
-            battery_rm: self.txn_getPsyBatteryRm(),
+            battery_rm: nodes::clamp0(self.txn_getPsyBatteryRm()),
             otg_online: self.txn_getPsyOtgOnline(),
             usb_status: self.txn_getPsyUsbStatus(),
-            pps_charge_power: self.txn_getBattPPSChgPower(),
+            pps_charging,
+            pps_charge_power: if pps_charging > 0 { watts } else { 0 },
             fast_charge: self.fast_charge_fast(),
             bms_status: self.txn_getBmsHeatingStatus(),
             ui_icon_type: self.external_charge_technology(),
@@ -519,15 +431,13 @@ impl Charger {
             cpa_power: watts,
             is_support_speed_charge: i32::from(watts > 0),
             bypass_chg_status: Self::bypass_charge_status(),
-            battery_fcc: self.txn_getPsyBatteryFcc(),
+            charge_time_remaining: Self::read_charge_time_remaining_minutes(),
+            battery_fcc: nodes::clamp0(self.txn_getPsyBatteryFcc()),
         };
         json_config::build_update_json(&inputs)
     }
 
-    /// Version-aware implementation. `interface_version` comes from the
-    /// resolved M0 profile; the legacy 3-argument entry point below uses the
-    /// manifest-path fallback. No system-property read is involved.
-    fn txn_getChgConfig_versioned(
+    pub(crate) fn txn_getChgConfig_with_version(
         &self,
         a0: i32,
         a1: &str,
@@ -536,20 +446,22 @@ impl Charger {
     ) -> String {
         self.fast_charge_refresh();
         match ChgFuncFlag::from_wire(a0) {
-            ChgFuncFlag::GET_UPDATE => self.build_update_json(),
+            ChgFuncFlag::GET_CHARGER_INFO | ChgFuncFlag::GET_UPDATE => self.build_update_json(),
             ChgFuncFlag::GET_HANDSHAKE => {
                 json_config::handshake_response(a1, a2, interface_version).to_string()
             }
-            ChgFuncFlag::LEGACY_TECHNOLOGY => self.external_charge_technology().to_string(),
-            ChgFuncFlag::LEGACY_WATTS | ChgFuncFlag::LEGACY_CPA_WATTS => {
-                self.fast_charge_watts().to_string()
+            ChgFuncFlag::GET_UI_CHG_ICON_TYPE => self.external_charge_technology().to_string(),
+            ChgFuncFlag::GET_UI_POWER_VALUE
+            | ChgFuncFlag::GET_ADAPTER_POWER_VALUE
+            | ChgFuncFlag::GET_CPA_POWER_VALUE => self.fast_charge_watts().to_string(),
+            ChgFuncFlag::GET_DEVICE_POWER_VALUE => constants::K_DEVICE_MAX_WATTS.to_string(),
+            ChgFuncFlag::IS_SUPPORT_SINGLE_HYPER_SPEED => self.fast_charge_fast().to_string(),
+            ChgFuncFlag::GET_BATT_UI_CYCLE_COUNT => self.getPsyBatteryCC().max(0).to_string(),
+            ChgFuncFlag::GET_BATTERY_TYPE => {
+                let t = Self::read_string_path(a52s::BATTERY_TECHNOLOGY);
+                if t.is_empty() { "Li-ion".to_string() } else { t }
             }
-            ChgFuncFlag::LEGACY_SUPER_SPEED => self.fast_charge_fast().to_string(),
             ChgFuncFlag::BYPASS_STATUS | ChgFuncFlag::BYPASS_SUPPORT => {
-                // The third argument is the Oplus caller id.  The framework
-                // (OplusBatteryService) asks with 1 and wants the live state,
-                // while GameSpace (through COSA or RemoteClientService) asks
-                // with 2 or 3 and wants the support code (3 = supported).
                 if a2 == 1 {
                     Self::bypass_charge_status().to_string()
                 } else if Self::bypass_charge_supported() {
@@ -558,37 +470,15 @@ impl Charger {
                     "0".to_string()
                 }
             }
+            ChgFuncFlag::GET_WLS_POWERBANK_INFO => String::new(),
             _ => "0".to_string(),
         }
     }
 
-    /// Entry point for an M0-aware dispatcher. Pass `profile.version` here.
-    /// Currently unused by the legacy 3-argument dispatcher; #a77 wires M0
-    /// into txn.rs and switches this call site.
-    #[allow(dead_code)]
-    pub(crate) fn txn_getChgConfig_with_version(
-        &self,
-        a0: i32,
-        a1: &str,
-        a2: i32,
-        interface_version: i32,
-    ) -> String {
-        self.txn_getChgConfig_versioned(a0, a1, a2, interface_version)
-    }
-
-    /// Legacy 3-argument dispatcher entry point. Uses the manifest-path
-    /// version fallback so flag 31 never depends on the misleading system
-    /// properties that mis-classify the mixed OS15-layout X6739 as OS16.
-    pub(crate) fn txn_getChgConfig(&self, a0: i32, a1: &str, a2: i32) -> String {
-        self.txn_getChgConfig_versioned(a0, a1, a2, json_config::manifest_interface_version())
-    }
-
     pub(crate) fn txn_setChgConfig(&self, a0: i32, a1: &str, _a2: i32) -> i32 {
-        self.lock_state()
-            .chg_config
-            .insert(a0, a1.to_string());
+        self.lock_state().chg_config.insert(a0, a1.to_string());
         match a0 {
-            0x18 | 0x19 => {
+            24 | 25 => {
                 let mut target = 0;
                 let sw = bypass::parse_game_toggle(a1, &mut target);
                 if sw >= 0 {
@@ -600,7 +490,7 @@ impl Charger {
                     self.apply_bypass_policy(true);
                 }
             }
-            0x5 | 0xe => {
+            5 | 14 => {
                 let mut st = -1;
                 let mut percent = 0;
                 bypass::parse_up_limit(a1, &mut st, &mut percent);
@@ -620,12 +510,8 @@ impl Charger {
         0
     }
 
-    // --- USB eye diagram --------------------------------------------------
-
     pub(crate) fn txn_setUsbEyeDiagram(&self, a0: i32, a1: &str, _a2: bool) -> i32 {
-        self.lock_state()
-            .usb_eye_diagram
-            .insert(a0, a1.to_string());
+        self.lock_state().usb_eye_diagram.insert(a0, a1.to_string());
         0
     }
 
@@ -635,6 +521,60 @@ impl Charger {
             .get(&a0)
             .cloned()
             .unwrap_or_default()
+    }
+
+    // --- ColorOS 17 V12 New Methods (Transactions 131-134) ----------------
+
+    pub(crate) fn txn_queryRgcpHboostInfo(&self) -> String {
+        let vbat_uv = Self::read_int_path(a52s::BATTERY_VOLTAGE_NOW);
+        let vbat_mv = if !nodes::is_error(vbat_uv) && vbat_uv > 0 {
+            vbat_uv / 1000
+        } else {
+            0
+        };
+        let mut out = String::new();
+        Self::append_int(&mut out, "boost_ic_type", -1);
+        Self::append_int(&mut out, "boost_vph_power", vbat_mv);
+        Self::append_int(&mut out, "boost_deviceid", -1);
+        Self::append_int(&mut out, "boost_vbat", vbat_mv);
+        Self::append_int(&mut out, "boost_cv", 0);
+        out
+    }
+
+    pub(crate) fn txn_setCV(&self, cv_value: i32, _flag: i32) -> String {
+        if !(2500..=5000).contains(&cv_value) {
+            return "FAIL".to_string();
+        }
+        if Self::write_string_path("/sys/class/oplus_chg/common/boost_cv", &cv_value.to_string()) {
+            "OK".to_string()
+        } else {
+            "FAIL".to_string()
+        }
+    }
+
+    pub(crate) fn txn_getDeepSleepClustersSleepWake(&self) -> String {
+        String::new()
+    }
+
+    pub(crate) fn txn_getPowerbankInfo(&self, msg_type: &str, callname: i32) -> String {
+        if msg_type.is_empty() || (callname != 1 && callname != 2) {
+            return "-1".to_string();
+        }
+        if msg_type == "update" {
+            let ok = Self::write_string_path(
+                "/sys/class/oplus_chg/common/powerbank_update_action",
+                &callname.to_string(),
+            );
+            return if ok { "0" } else { "-1" }.to_string();
+        }
+        let path = match msg_type {
+            "fixed" => "/sys/class/oplus_chg/common/powerbank_fixed_msg",
+            "dynamic" => "/sys/class/oplus_chg/common/powerbank_dynamic_msg",
+            "abnormal" => "/sys/class/oplus_chg/common/powerbank_abnormal_msg",
+            _ => return "-1".to_string(),
+        };
+        let val = Self::read_string_path(path);
+        if val.is_empty() { "-1".to_string() } else { val }
     }
 
     // --- test kit ---------------------------------------------------------
@@ -669,249 +609,91 @@ impl Charger {
     // --- diagnostic dumps -------------------------------------------------
 
     pub(crate) fn txn_queryChargeInfo(&self) -> String {
+        self.fast_charge_refresh();
         let mut out = String::new();
+        let pps_ing = self.getBattPPSChgIng();
+        let watts = self.fast_charge_watts();
         Self::append_int(&mut out, "bcc_exp_status", self.lock_state().bcc_exp_status);
-        Self::append_int(
-            &mut out,
-            "battery_capacity",
-            Self::read_int_path("/sys/class/power_supply/battery/capacity"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_voltage_now",
-            Self::read_int_path("/sys/class/power_supply/battery/voltage_now"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_voltage_min",
-            Self::read_int_path("/sys/class/power_supply/battery/voltage_min"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_temp",
-            Self::read_int_path("/sys/class/power_supply/battery/temp"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_current_now",
-            Self::read_int_path("/sys/class/power_supply/battery/current_now"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_charge_now",
-            Self::read_int_path("/sys/class/power_supply/battery/charge_now"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_sub_current",
-            Self::read_int_path("/sys/class/power_supply/battery/current_avg"),
-        );
-        Self::append_int(
-            &mut out,
-            "usb_fast_chg_type",
-            Self::read_int_path("/sys/class/power_supply/usb/fast_chg_type"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_voocchg_ing",
-            Self::read_int_path("/sys/devices/platform/charger/fast_chg_indicator"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_ppschg_ing",
-            Self::read_int_path("/sys/devices/platform/charger/fast_chg_indicator"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_ppschg_power",
-            Self::read_int_path("/sys/class/oplus_chg/battery/ppschg_power"),
-        );
-        Self::append_int(
-            &mut out,
-            "usb_input_current_now",
-            Self::read_int_path("/sys/class/power_supply/charger/input_current_limit"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_short_ic_otp_status",
-            Self::read_int_path("/sys/class/power_supply/battery/short_ic_otp_status"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_authenticate",
-            Self::read_int_path("/sys/class/power_supply/battery/authenticate"),
-        );
-        Self::append_int(
-            &mut out,
-            "battery_charge_technology",
-            Self::read_int_path("/sys/class/power_supply/battery/charge_technology"),
-        );
-        Self::append_int(
-            &mut out,
-            "parallel_chg_mos_status",
-            Self::read_int_path("/sys/class/oplus_chg/battery/parallel_chg_mos_status"),
-        );
-        Self::append_int(
-            &mut out,
-            "wireless_current_now",
-            Self::read_int_path("/sys/class/power_supply/wireless/current_now"),
-        );
-        Self::append_string(
-            &mut out,
-            "wireless_rx_version",
-            &Self::read_string_path("/proc/wireless/rx_version"),
-        );
-        Self::append_string(
-            &mut out,
-            "wireless_tx_version",
-            &Self::read_string_path("/proc/wireless/tx_version"),
-        );
-        Self::append_int(
-            &mut out,
-            "wireless_idt_adc_test",
-            Self::read_int_path("/proc/wireless/idt_adc_test"),
-        );
-        Self::append_string(
-            &mut out,
-            "wireless_real_type",
-            &Self::read_string_path("/sys/class/power_supply/wireless/real_type"),
-        );
-        Self::append_int(
-            &mut out,
-            "wireless_charge_pump_en",
-            Self::read_int_path("/proc/wireless/charge_pump_en"),
-        );
-        Self::append_string(
-            &mut out,
-            "wireless_deviated",
-            &Self::read_string_path("/proc/wireless/deviated"),
-        );
-        Self::append_string(
-            &mut out,
-            "battery_status",
-            &Self::read_string_path("/sys/class/power_supply/battery/status"),
-        );
-        Self::append_string(
-            &mut out,
-            "wireless_voltage_now",
-            &Self::read_string_path("/sys/class/power_supply/wireless/voltage_now"),
-        );
-        Self::append_string(
-            &mut out,
-            "battery_type_str",
-            &Self::read_string_path("/sys/class/oplus_chg/battery/battery_type"),
-        );
-
-        // The fast-charge block comes from the FastChargeDetector.
+        Self::append_int(&mut out, "battery_capacity", nodes::clamp0(Self::read_int_path(a52s::BATTERY_CAPACITY)));
+        Self::append_int(&mut out, "battery_voltage_now", nodes::clamp0(Self::read_int_path(a52s::BATTERY_VOLTAGE_NOW)));
+        Self::append_int(&mut out, "battery_voltage_min", nodes::clamp0(Self::read_int_path(a52s::BATTERY_INBAT_VOLTAGE)) * 1000);
+        Self::append_int(&mut out, "battery_temp", nodes::clamp0(Self::read_int_path(a52s::BATTERY_TEMP)));
+        Self::append_int(&mut out, "battery_current_now", nodes::clamp0(Self::read_int_path(a52s::BATTERY_CURRENT_NOW)));
+        Self::append_int(&mut out, "battery_charge_now", nodes::clamp0(Self::read_int_path(a52s::BATTERY_CHARGE_NOW)));
+        Self::append_int(&mut out, "battery_sub_current", nodes::clamp0(Self::read_int_path(a52s::BATTERY_CURRENT_AVG)));
+        Self::append_int(&mut out, "usb_fast_chg_type", self.fast_charge_type() as i32);
+        Self::append_int(&mut out, "battery_voocchg_ing", self.txn_getBattVoocChgIng());
+        Self::append_int(&mut out, "battery_ppschg_ing", pps_ing);
+        Self::append_int(&mut out, "battery_ppschg_power", if pps_ing > 0 { watts } else { 0 });
+        Self::append_int(&mut out, "usb_input_current_now", self.getPsyInputCurrent());
+        Self::append_int(&mut out, "battery_short_ic_otp_status", 0);
+        Self::append_int(&mut out, "battery_authenticate", self.getBattAuthenticate());
+        Self::append_int(&mut out, "battery_charge_technology", self.external_charge_technology());
+        Self::append_int(&mut out, "battery_uisoh", self.txn_getUIsohValue());
+        Self::append_int(&mut out, "parallel_chg_mos_status", 0);
+        Self::append_int(&mut out, "wireless_current_now", 0);
+        Self::append_string(&mut out, "wireless_rx_version", "");
+        Self::append_string(&mut out, "wireless_tx_version", "");
+        Self::append_int(&mut out, "wireless_idt_adc_test", 0);
+        Self::append_string(&mut out, "wireless_real_type", "");
+        Self::append_int(&mut out, "wireless_charge_pump_en", 0);
+        Self::append_string(&mut out, "wireless_deviated", "");
+        Self::append_string(&mut out, "battery_status", &Self::read_string_path(a52s::BATTERY_STATUS));
+        Self::append_string(&mut out, "wireless_voltage_now", "0");
+        Self::append_string(&mut out, "battery_type_str", &Self::read_string_path(a52s::BATTERY_TECHNOLOGY));
         Self::append_int(&mut out, "fast_charge", self.fast_charge_fast());
-        Self::append_int(
-            &mut out,
-            "charge_technology",
-            self.fast_charge_type() as i32,
-        );
-        Self::append_int(&mut out, "chg_power_watts", self.fast_charge_watts());
-        Self::append_int(
-            &mut out,
-            "pump_express",
-            if self.fast_charge_pump() { 1 } else { 0 },
-        );
+        Self::append_int(&mut out, "charge_technology", self.fast_charge_type() as i32);
+        Self::append_int(&mut out, "chg_power_watts", watts);
+        Self::append_int(&mut out, "pump_express", i32::from(self.fast_charge_pump()));
         out
     }
 
     pub(crate) fn txn_queryWlsPencilInfo(&self) -> String {
         let mut out = String::new();
-        Self::append_string(
-            &mut out,
-            "ble_mac_addr",
-            &Self::read_string_path("/sys/class/oplus_wireless/pencil/ble_mac_addr"),
-        );
-        Self::append_int(
-            &mut out,
-            "ping_time",
-            Self::read_int_path("/sys/class/oplus_wireless/pencil/ping_time"),
-        );
-        Self::append_int(
-            &mut out,
-            "tx_status",
-            Self::read_int_path("/sys/class/oplus_wireless/pencil/tx_status"),
-        );
-        Self::append_int(
-            &mut out,
-            "tx_current",
-            Self::read_int_path("/sys/class/oplus_wireless/pencil/tx_current"),
-        );
-        Self::append_int(
-            &mut out,
-            "tx_voltage",
-            Self::read_int_path("/sys/class/oplus_wireless/pencil/tx_voltage"),
-        );
-        Self::append_string(
-            &mut out,
-            "fw_version",
-            &Self::read_string_path("/sys/class/oplus_wireless/pencil/fw_version"),
-        );
-        Self::append_int(
-            &mut out,
-            "wireless_ic_id",
-            Self::read_int_path("/sys/class/oplus_wireless/pencil/wireless_ic_id"),
-        );
+        Self::append_string(&mut out, "ble_mac_addr", "");
+        Self::append_int(&mut out, "ping_time", 0);
+        Self::append_int(&mut out, "tx_status", 0);
+        Self::append_int(&mut out, "tx_current", 0);
+        Self::append_int(&mut out, "tx_voltage", 0);
+        Self::append_string(&mut out, "fw_version", "");
+        Self::append_int(&mut out, "wireless_ic_id", 0);
         out
     }
 
     pub(crate) fn txn_getBccCsvData(&self) -> String {
         let mut out = String::new();
-        Self::append_int(
-            &mut out,
-            "cool_down",
-            Self::read_int_path("/sys/devices/platform/charger/Thermal_throttle"),
-        );
-        Self::append_int(
-            &mut out,
-            "chip_soc",
-            Self::read_int_path("/sys/class/power_supply/battery/chip_soc"),
-        );
-        Self::append_int(
-            &mut out,
-            "capacity",
-            Self::read_int_path("/sys/class/power_supply/battery/capacity"),
-        );
-        Self::append_string(
-            &mut out,
-            "status",
-            &Self::read_string_path("/sys/class/power_supply/battery/status"),
-        );
+        let cap = nodes::clamp0(Self::read_int_path(a52s::BATTERY_CAPACITY));
+        Self::append_int(&mut out, "cool_down", self.getChargerCoolDown());
+        Self::append_int(&mut out, "chip_soc", cap);
+        Self::append_int(&mut out, "capacity", cap);
+        Self::append_string(&mut out, "status", &Self::read_string_path(a52s::BATTERY_STATUS));
         out
     }
 
-    // --- hand-written accessors ------------------------------------------
+    // --- hand-written A52s accessors --------------------------------------
 
-    // The ADC node is in mV, the Oplus node is in uV, so the fallback is
-    // scaled before it is reported.
     pub(crate) fn txn_getChargerIdVolt(&self) -> i32 {
-        let mut val = nodes::read_node_int(
-            "/sys/class/power_supply/battery/chargerid_volt",
-            Some("/sys/devices/platform/charger/ADC_Charger_Voltage"),
-        );
-        if !nodes::is_error(val) && val != 0 {
-            val *= 1000;
+        if nodes::clamp0(Self::read_int_path(a52s::BATTERY_DIRECT_CHARGING_STATUS)) > 0 {
+            let vbus = Self::read_int_path(a52s::BATTERY_DC_VBUS);
+            if !nodes::is_error(vbus) && vbus > 0 {
+                return vbus * 1000;
+            }
         }
-        val
+        if let Some(iv) = nodes::read_voter_value("IV") {
+            if iv > 0 {
+                return iv * 1000;
+            }
+        }
+        0
     }
 
     pub(crate) fn txn_getBattPPSChgPower(&self) -> i32 {
-        let cap_path = std::env::var("OPLUS_CHARGER_CAPACITY_NODE")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/sys/devices/platform/charger/adapter_capacity".to_string());
-        let mut val = nodes::read_node_int_single(&cap_path);
-        if val <= 0 || nodes::is_error(val) {
-            val = nodes::read_node_int_single("/sys/class/power_supply/tran-auto-test/ta_power");
-        }
-        nodes::clamp0(val)
+        self.fast_charge_refresh();
+        self.fast_charge_watts()
     }
 
     pub(crate) fn txn_getPsyBatteryFcc(&self) -> i32 {
-        let mut raw = nodes::read_node_int_single("/sys/class/power_supply/battery/charge_full");
+        let mut raw = nodes::read_node_int_single(a52s::BATTERY_CHARGE_FULL);
         if !nodes::is_error(raw) {
             raw /= 1000;
         }
@@ -919,7 +701,7 @@ impl Charger {
     }
 
     pub(crate) fn txn_getPsyBatteryRm(&self) -> i32 {
-        let mut raw = nodes::read_node_int_single("/sys/class/power_supply/battery/charge_counter");
+        let mut raw = nodes::read_node_int_single(a52s::BATTERY_CHARGE_COUNTER);
         if !nodes::is_error(raw) {
             raw /= 1000;
         }
@@ -927,119 +709,56 @@ impl Charger {
     }
 
     pub(crate) fn txn_getPsyOtgOnline(&self) -> i32 {
-        let mut val = nodes::read_node_int(
-            "/sys/class/power_supply/usb/otg_online",
-            Some("/sys/class/oplus_chg/usb/otg_online"),
-        );
-        if nodes::is_error(val) {
-            let is_otg = nodes::read_node_int_single("/sys/class/udc/11201000.usb0/is_otg");
-            val = if is_otg == 1 { 1 } else { 0 };
-        }
-        val
+        let val = nodes::read_node_int(a52s::OTG_ONLINE, Some(a52s::SM5714_OTG_ONLINE));
+        i32::from(nodes::clamp0(val) > 0)
     }
 
     pub(crate) fn txn_getPsyOtgSwitch(&self) -> i32 {
-        let mut val = nodes::read_node_int(
-            "/sys/class/power_supply/usb/otg_switch",
-            Some("/sys/class/oplus_chg/usb/otg_switch"),
-        );
-        if nodes::is_error(val) {
-            val = OTG_SWITCH_STATE.load(Ordering::Relaxed);
+        if self.txn_getPsyOtgOnline() > 0 {
+            1
+        } else {
+            OTG_SWITCH_STATE.load(Ordering::Relaxed)
         }
-        val
     }
 
     pub(crate) fn txn_getPsyUsbOnline(&self) -> i32 {
-        let mut val = nodes::read_node_int(
-            "/sys/class/power_supply/usb/online",
-            Some("/sys/class/oplus_chg/usb/online"),
-        );
-        if nodes::is_error(val) {
-            val = nodes::read_node_int_single("/sys/class/power_supply/charger/online");
-            if nodes::is_error(val) {
-                val = 0;
-            }
-        }
-        val
+        nodes::clamp0(nodes::read_node_int_single(a52s::USB_ONLINE))
     }
 
     pub(crate) fn txn_getPsyUsbStatus(&self) -> i32 {
-        // usb_status is a bitmask of USB-port abnormality flags, NOT an online
-        // flag: bit 0 = "liquid or foreign object in the port", bit 1 =
-        // "humidity".  com.oplus.powermonitor's UsbStatusWarningService pops
-        // the "Alien object or liquid detected" warning whenever either bit is
-        // set, so returning charger/online (1) here false-alarms once per
-        // minute. When the USB node is unavailable there is no sensor-backed
-        // value to report, so the only safe fallback is 0.
-        let val = nodes::read_node_int_single("/sys/class/power_supply/usb/usb_status");
-        if nodes::is_error(val) {
-            0
-        } else {
-            val
-        }
+        let water = nodes::read_node_int_single(a52s::CCIC_WATER);
+        i32::from(!nodes::is_error(water) && water > 0)
     }
 
-    // The MMI factory-mode disable is a request on the bypass node, not a
-    // latch: recording it and re-deriving the node keeps the monitor able to
-    // clear it again, which a direct write could never do.
     pub(crate) fn txn_setPsyMmiChgEn(&self, a0: &str) -> i32 {
-        {
-            let mut st = self.lock_state();
-            st.mmi_charging_disabled = if a0 == "0" { 1 } else { 0 };
-        }
-        if a0 == "0" || a0 == "1" {
-            self.apply_bypass_policy(true);
-        }
-        let rc = nodes::write_node(
-            "/sys/class/power_supply/battery/mmi_charging_enable",
-            Some("/sys/class/oplus_chg/battery/mmi_charging_enable"),
-            a0,
-        );
-        if rc < 0 {
-            0
-        } else {
-            rc
-        }
+        let enable = match a0 {
+            "1" | "true" => 1,
+            "0" | "false" => 0,
+            _ => match nodes::parse_strict_i32(a0) {
+                Some(v @ (0 | 1)) => v,
+                _ => return -1,
+            },
+        };
+        self.lock_state().mmi_charging_disabled = i32::from(enable == 0);
+        self.apply_bypass_policy(true);
+        0
     }
 
     pub(crate) fn txn_setPsyOtgSwitch(&self, a0: &str) -> i32 {
         let parsed = match a0 {
             "1" | "true" => 1,
             "0" | "false" => 0,
-            _ => c_atoi(a0.as_bytes()),
+            _ => match nodes::parse_strict_i32(a0) {
+                Some(v @ (0 | 1)) => v,
+                _ => return -1,
+            },
         };
-        let val_str = if parsed == 1 { "1" } else { "0" };
-        nodes::write_node(constants::tran::OTG_CTL, None, val_str);
-        nodes::write_node(
-            "/sys/class/power_supply/usb/otg_switch",
-            Some("/sys/class/oplus_chg/usb/otg_switch"),
-            val_str,
-        );
+        let path = std::env::var("OPLUS_CHARGER_OTG_NODE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| a52s::BATTERY_OTG_CONTROL.to_string());
+        let rc = nodes::write_node(&path, None, if parsed == 1 { "1" } else { "0" });
         OTG_SWITCH_STATE.store(parsed, Ordering::Relaxed);
-        0
+        if rc < 0 { 0 } else { rc }
     }
 }
-
-/// atoi(), used for the string-encoded setters.
-pub(crate) fn c_atoi(buf: &[u8]) -> i32 {
-    let mut i = 0;
-    while i < buf.len()
-        && (buf[i] == b' ' || buf[i] == b'\t' || buf[i] == b'\n' || buf[i] == b'\r')
-    {
-        i += 1;
-    }
-    let mut neg = false;
-    if i < buf.len() && (buf[i] == b'+' || buf[i] == b'-') {
-        neg = buf[i] == b'-';
-        i += 1;
-    }
-    let mut v: i64 = 0;
-    while i < buf.len() && buf[i].is_ascii_digit() {
-        v = v * 10 + (buf[i] - b'0') as i64;
-        i += 1;
-    }
-    let v = if neg { -v } else { v };
-    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
-}
-
-

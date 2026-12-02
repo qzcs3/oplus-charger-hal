@@ -1,22 +1,13 @@
-// classify_test.cpp - device-side proof of the 33 W / 45 W classification.
+// classify_test.cpp - host/device proof of Samsung Galaxy A52s 5G (SM7325)
+// 15 W Fast Charging / 25 W Super Fast Charging classification.
 //
-// It drives the REAL FastChargeDetector (the same class the HAL uses) against
-// fixture files, so the numbers printed here are produced by the shipped
-// logic, not by a re-implementation of the thresholds.
+// Drives the real FastChargeDetector against fixture files so every result is
+// produced by the shipped HAL logic.
 //
-// The fixtures stand in for the two device nodes:
-//   <dir>/pump   - /sys/devices/platform/charger/Pump_Express
-//   <dir>/cap    - /sys/devices/platform/charger/adapter_capacity
-// and for the oplus driver nodes:
-//   <dir>/tech   - charge_technology  ("VOOC"/"SVOOC"/...)
-//   <dir>/fast   - fast_charge        (0/1)
-//
-// Usage:  classify_test <fixture-dir>
-//
-// Expected classification:
-//   < 33 W   -> UNKNOWN (0)  normal
-//   33..44 W -> VOOC    (1)  fast charge
-//   >= 45 W  -> SVOOC   (2)  SuperVOOC
+// Expected classification on A52s 5G (SM5714 + PCA9468 25 W PPS):
+//   < 15 W   -> UNKNOWN (0)  normal
+//   15..24 W -> VOOC    (1)  fast charge (15 W AFC / QC / PD)
+//   >= 25 W  -> SVOOC   (2)  Super Fast Charging (25 W PPS direct charge)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,45 +33,77 @@ std::string fixture(const std::string& dir, const char* name) {
     return dir + "/" + name;
 }
 
-// Drives one case through the real detector.
-FastChargeState runCase(const std::string& dir, const std::string& tech, int fast,
-                         const std::string& pump, const std::string& cap) {
+FastChargeState runOplusOrWattsCase(const std::string& dir, const std::string& tech, int fast,
+                                    const std::string& pump, const std::string& cap) {
     const std::string techPath = fixture(dir, "tech");
     const std::string fastPath = fixture(dir, "fast");
     const std::string pumpPath = fixture(dir, "pump");
     const std::string capPath = fixture(dir, "cap");
-    const std::string indicatorPath = fixture(dir, "fast_indicator");
 
     writeFile(techPath, tech);
     writeFile(fastPath, std::to_string(fast));
     writeFile(pumpPath, pump);
     writeFile(capPath, cap);
-    writeFile(indicatorPath, "0");
 
     FastChargeNodes nodes;
     nodes.oplusChargeTechnology = techPath.c_str();
     nodes.oplusFastCharge = fastPath.c_str();
-    nodes.oplusPpschgPower = nullptr;  // not present -> not read
-    nodes.powerSupplyChargeTechnology = nullptr;
-    nodes.powerSupplyFastCharge = nullptr;
     nodes.pumpExpress = pumpPath.c_str();
     nodes.adapterCapacity = capPath.c_str();
-    nodes.fastChgIndicator = indicatorPath.c_str();
 
     FastChargeDetector detector(nodes);
     return detector.state();
 }
 
-void expect(const char* label, const std::string& dir, const std::string& tech, int fast,
-            const std::string& pump, const std::string& cap, int wantType, const char* wantName) {
-    FastChargeState state = runCase(dir, tech, fast, pump, cap);
-    bool ok = (state.fastChgType == wantType);
-    printf("%s  %-28s type=%d (%s)  fastCharge=%d  watts=%d  pump=%d  valid=%d\n",
-           ok ? "OK  " : "FAIL",
-           label, state.fastChgType, FastChargeDetector::technologyName(state.fastChgType),
-           state.fastCharge, state.watts, state.pumpEngaged ? 1 : 0, state.valid ? 1 : 0);
+FastChargeState runSamsungCase(const std::string& dir, int acOnline, int usbOnline,
+                               const std::string& status, int hvStatus, int dcStatus,
+                               const std::string& chargingType, int dcVbusMv, int dcIinMa) {
+    const std::string acPath = fixture(dir, "ac_online");
+    const std::string usbPath = fixture(dir, "usb_online");
+    const std::string wlPath = fixture(dir, "wl_online");
+    const std::string statusPath = fixture(dir, "status");
+    const std::string hvPath = fixture(dir, "hv_charger_status");
+    const std::string dcPath = fixture(dir, "direct_charging_status");
+    const std::string typePath = fixture(dir, "charging_type");
+    const std::string vbusPath = fixture(dir, "dc_vbus");
+    const std::string iinPath = fixture(dir, "direct_charging_iin");
+
+    writeFile(acPath, std::to_string(acOnline));
+    writeFile(usbPath, std::to_string(usbOnline));
+    writeFile(wlPath, "0");
+    writeFile(statusPath, status);
+    writeFile(hvPath, std::to_string(hvStatus));
+    writeFile(dcPath, std::to_string(dcStatus));
+    writeFile(typePath, chargingType);
+    writeFile(vbusPath, std::to_string(dcVbusMv));
+    writeFile(iinPath, std::to_string(dcIinMa));
+
+    FastChargeNodes nodes;
+    nodes.acOnline = acPath.c_str();
+    nodes.usbOnline = usbPath.c_str();
+    nodes.wirelessOnline = wlPath.c_str();
+    nodes.batteryStatus = statusPath.c_str();
+    nodes.hvChargerStatus = hvPath.c_str();
+    nodes.directChargingStatus = dcPath.c_str();
+    nodes.chargingType = typePath.c_str();
+    nodes.dcVbus = vbusPath.c_str();
+    nodes.directChargingIin = iinPath.c_str();
+
+    FastChargeDetector detector(nodes);
+    return detector.state();
+}
+
+void expectState(const char* label, const FastChargeState& state, int wantType, int wantFast,
+                 int wantMinWatts, const char* wantName) {
+    bool ok = (state.fastChgType == wantType) && (state.fastCharge == wantFast) &&
+              (state.watts >= wantMinWatts);
+    printf("%s  %-34s type=%d (%s)  fast=%d  watts=%d  pump=%d  valid=%d\n",
+           ok ? "OK  " : "FAIL", label, state.fastChgType,
+           FastChargeDetector::technologyName(state.fastChgType), state.fastCharge, state.watts,
+           state.pumpEngaged ? 1 : 0, state.valid ? 1 : 0);
     if (!ok) {
-        printf("      expected type=%d (%s)\n", wantType, wantName);
+        printf("      expected type=%d (%s) fast=%d watts>=%d\n", wantType, wantName, wantFast,
+               wantMinWatts);
         ++g_failures;
     }
 }
@@ -94,39 +117,53 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[1];
 
-    // The pure threshold table, straight through the shipped classifier.
-    printf("== classifyWatts threshold table ==\n");
-    struct Case { int watts; int want; const char* name; };
+    printf("== classifyWatts threshold table (A52s 15 W / 25 W) ==\n");
+    struct Case {
+        int watts;
+        int want;
+        const char* name;
+    };
     const Case cases[] = {
-            {0, 0, "UNKNOWN"},  {20, 0, "UNKNOWN"}, {32, 0, "UNKNOWN"},
-            {33, 1, "VOOC"},    {34, 1, "VOOC"},   {44, 1, "VOOC"},
-            {45, 2, "SVOOC"},   {65, 2, "SVOOC"},  {100, 2, "SVOOC"},
+            {0, 0, "UNKNOWN"},  {5, 0, "UNKNOWN"},  {10, 0, "UNKNOWN"}, {14, 0, "UNKNOWN"},
+            {15, 1, "VOOC"},    {18, 1, "VOOC"},    {24, 1, "VOOC"},    {25, 2, "SVOOC"},
+            {45, 2, "SVOOC"},   {65, 2, "SVOOC"},
     };
     for (const Case& c : cases) {
         int got = FastChargeDetector::classifyWatts(c.watts);
         bool ok = (got == c.want);
-        printf("%s  %3d W -> type=%d (%-7s) expected %d (%s)\n",
-               ok ? "OK  " : "FAIL", c.watts, got,
+        printf("%s  %3d W -> type=%d (%-7s) expected %d (%s)\n", ok ? "OK  " : "FAIL", c.watts, got,
                FastChargeDetector::technologyName(got), c.want, c.name);
         if (!ok) {
             ++g_failures;
         }
     }
 
-    printf("\n== end-to-end through the detector (charger-driver nodes) ==\n");
-    // Without the oplus driver, the detector must fall back to the
-    // charger-driver pair and classify the watts itself.
-    expect("normal 5 W", dir, "", 0, "0", "5", 0, "UNKNOWN");
-    expect("fast charge 33 W", dir, "", 0, "1", "33", 1, "VOOC");
-    expect("fast charge 40 W", dir, "", 0, "1", "40", 1, "VOOC");
-    expect("supervooc 45 W", dir, "", 0, "1", "45", 2, "SVOOC");
-    expect("supervooc 65 W", dir, "", 0, "1", "65", 2, "SVOOC");
-    expect("supervooc 120 W", dir, "", 0, "1", "120", 2, "SVOOC");
+    printf("\n== fixture watts classification ==\n");
+    expectState("normal 5 W", runOplusOrWattsCase(dir, "", 0, "0", "5"), 0, 0, 0, "UNKNOWN");
+    expectState("fast charge 15 W", runOplusOrWattsCase(dir, "", 0, "1", "15"), 1, 1, 15, "VOOC");
+    expectState("fast charge 18 W", runOplusOrWattsCase(dir, "", 0, "1", "18"), 1, 1, 18, "VOOC");
+    expectState("super fast 25 W", runOplusOrWattsCase(dir, "", 0, "1", "25"), 2, 1, 25, "SVOOC");
 
-    printf("\n== oplus driver present: the kernel's own verdict wins ==\n");
-    expect("oplus says VOOC", dir, "VOOC\n", 1, "0", "0", 1, "VOOC");
-    expect("oplus says SVOOC", dir, "SVOOC\n", 1, "0", "0", 2, "SVOOC");
-    expect("oplus says PD", dir, "PD\n", 0, "0", "0", 3, "PD");
+    printf("\n== oplus driver present: kernel verdict wins ==\n");
+    expectState("oplus says VOOC", runOplusOrWattsCase(dir, "VOOC\n", 1, "0", "0"), 1, 1, 0, "VOOC");
+    expectState("oplus says SVOOC", runOplusOrWattsCase(dir, "SVOOC\n", 1, "0", "0"), 2, 1, 0,
+                "SVOOC");
+    expectState("oplus says PD", runOplusOrWattsCase(dir, "PD\n", 0, "0", "0"), 3, 0, 0, "PD");
+
+    printf("\n== Samsung A52s SM5714 + PCA9468 live-node classification ==\n");
+    expectState("discharging (unplugged)",
+                runSamsungCase(dir, 0, 0, "Discharging", 0, 0, "NONE", 0, 0), 0, 0, 0, "UNKNOWN");
+    expectState("USB 5 W charging", runSamsungCase(dir, 0, 1, "Charging", 0, 0, "USB", 0, 0), 0, 0,
+                0, "UNKNOWN");
+    expectState("AFC 15 W (hv_charger_status=1)",
+                runSamsungCase(dir, 1, 0, "Charging", 1, 0, "AFC", 0, 0), 1, 1, 15, "VOOC");
+    expectState("PD 15 W (charging_type=PD)",
+                runSamsungCase(dir, 1, 0, "Charging", 0, 0, "PDIC", 0, 0), 1, 1, 15, "VOOC");
+    expectState("PPS 25 W (direct_charging_status=1)",
+                runSamsungCase(dir, 1, 0, "Charging", 2, 1, "PDIC_APDO", 9200, 2700), 2, 1, 25,
+                "SVOOC");
+    expectState("PPS 25 W (hv_charger_status=2)",
+                runSamsungCase(dir, 1, 0, "Charging", 2, 0, "HV_TA", 0, 0), 2, 1, 25, "SVOOC");
 
     printf("\n%s: %d failure(s)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

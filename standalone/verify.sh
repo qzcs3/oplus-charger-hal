@@ -1,26 +1,13 @@
 #!/usr/bin/env bash
-# Offline checks on the rebuilt HAL.
-#
-# What is proven here:
-#   * the artifact is a 64-bit AArch64 PIE with the Android linker
-#   * DT_NEEDED contains only libraries a vendor process can load
-#   * the AIDL service name the binary registers is the shipped one
-#   * the interface descriptor matches the shipped stub
-#   * the 33 W / 45 W classification really is in the binary
-#
-# What is NOT proven here: the service was never run on a device.
+# Offline verification of the ColorOS 17 V12 A52s SM7325 OPlus Charger HAL.
 set -uo pipefail
 
-# NOTE: no `set -e`, and every pipeline below is written so that the producer
-# is not killed by SIGPIPE: `grep -q` exits as soon as it matches, which makes
-# the upstream command die with status 141 and, under `pipefail`, turns a
-# successful check into a failure.  Dumps go into a file first, then grep.
 HERE_VERIFY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$HERE_VERIFY/build/verify_work"
 mkdir -p "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
-BIN="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dist/vendor/bin/hw/vendor.oplus.hardware.charger-V3-service}"
+BIN="${1:-$HERE_VERIFY/dist/vendor/bin/hw/vendor.oplus.hardware.charger-V12-service}"
 [ -f "$BIN" ] || { echo "FAIL: $BIN does not exist"; exit 1; }
 
 fail=0
@@ -41,64 +28,84 @@ check "ELF64 AArch64 PIE" bash -c "file '$BIN' | grep -q 'ELF 64-bit LSB pie exe
 check "Android linker64" bash -c "file '$BIN' | grep -q '/system/bin/linker64'"
 
 echo
-echo "== dynamic dependencies =="
+echo "== dynamic dependencies (strict LL-NDK) =="
 NEEDED="$(llvm-readelf -d "$BIN" 2>/dev/null | grep NEEDED | sed 's/.*\[\(.*\)\]/\1/')"
 echo "$NEEDED" | sed 's/^/  /'
 for lib in $NEEDED; do
     case "$lib" in
-        libc.so|libdl.so|libm.so|liblog.so|libbinder_ndk.so|libc++_shared.so)
-            echo "PASS  $lib is loadable by a vendor process" ;;
+        libc.so|libdl.so|libm.so|liblog.so|libbinder_ndk.so)
+            echo "PASS  $lib is LL-NDK / bionic core" ;;
         *)
-            echo "FAIL  $lib is not a vendor-loadable library"
+            echo "FAIL  $lib is NOT allowed in vendor LL-NDK binary"
             fail=1 ;;
     esac
 done
 
 echo
-echo "== interface identity =="
-llvm-strings -n 8 "$BIN" > "$WORK/strings.txt"
+echo "== VINTF stability import =="
+llvm-nm -D --undefined-only "$BIN" > "$WORK/undef.txt" 2>/dev/null
+if grep -q 'AIBinder_markVintfStability' "$WORK/undef.txt"; then
+    echo "PASS  AIBinder_markVintfStability imported"
+else
+    echo "FAIL  AIBinder_markVintfStability NOT imported (VINTF stability broken!)"
+    fail=1
+fi
+
+echo
+echo "== interface identity (ColorOS 17 V12) =="
+llvm-strings -n 6 "$BIN" > "$WORK/strings.txt"
 if grep -qx 'vendor.oplus.hardware.charger.ICharger' "$WORK/strings.txt"; then
-    echo "PASS  AIDL descriptor matches the shipped stub"
+    echo "PASS  AIDL descriptor matches vendor.oplus.hardware.charger.ICharger"
 else
     echo "FAIL  AIDL descriptor missing"
     fail=1
 fi
-if grep -qx '/default' "$WORK/strings.txt"; then
-    echo "PASS  service instance /default present"
+if grep -qx '868f0bbef40e886a9d0f2c16520c828858cc2980' "$WORK/strings.txt"; then
+    echo "PASS  ColorOS 17 V12 interface hash present"
+else
+    echo "FAIL  ColorOS 17 V12 interface hash missing"
+    fail=1
+fi
+if grep -qx 'vendor.oplus.hardware.charger.ICharger/default' "$WORK/strings.txt"; then
+    echo "PASS  service instance vendor.oplus.hardware.charger.ICharger/default present"
 else
     echo "FAIL  service instance missing"
     fail=1
 fi
 
 echo
-echo "== fast charge thresholds =="
-# 33 and 45 as immediate operands in the built binary: the compiler folds
-# them into a mov/movk pair, so look for the literal values in .text.
-llvm-objdump -d "$BIN" > "$WORK/disasm.txt" 2>/dev/null
-if grep -qE 'mov[[:space:]]+w[0-9]+, #0x21\b' "$WORK/disasm.txt"; then
-    echo "PASS  33 (0x21) is present as an immediate"
-else
-    echo "FAIL  33 (0x21) not found as an immediate"
-    fail=1
-fi
-if grep -qE 'mov[[:space:]]+w[0-9]+, #0x2d\b' "$WORK/disasm.txt"; then
-    echo "PASS  45 (0x2d) is present as an immediate"
-else
-    echo "FAIL  45 (0x2d) not found as an immediate"
-    fail=1
-fi
-
-echo
-echo "== node paths =="
-for path in /sys/devices/platform/charger/Pump_Express \
-            /sys/devices/platform/charger/adapter_capacity \
-            /sys/devices/platform/charger/fast_chg_indicator \
-            /sys/class/oplus_chg/battery/charge_technology; do
+echo "== verified A52s SM7325 sysfs nodes =="
+for path in /sys/class/power_supply/battery/batt_slate_mode \
+            /sys/class/power_supply/battery/hv_charger_status \
+            /sys/class/power_supply/battery/direct_charging_status \
+            /sys/class/power_supply/battery/fg_asoc \
+            /sys/class/power_supply/battery/batt_read_raw_soc \
+            /sys/class/power_supply/battery/time_to_full_now \
+            /sys/class/sec/ccic/water; do
     if grep -qx "$path" "$WORK/strings.txt"; then
         echo "PASS  $path"
     else
-        echo "FAIL  $path missing from the binary"
+        echo "FAIL  $path missing from binary"
         fail=1
+    fi
+done
+
+echo
+echo "== forbidden MTK / Transsion / Treble-violation strings =="
+for bad in /sys/devices/platform/charger/Pump_Express \
+           /sys/devices/platform/charger/adapter_capacity \
+           /sys/devices/platform/charger/bypass_charger \
+           /sys/class/power_supply/tran-auto-test \
+           /sys/class/power_supply/mtk-master-charger \
+           /sys/devices/platform/odm/odm:tran_battery \
+           11201000.usb0 \
+           /system/bin/service \
+           persist.sys.rianixia; do
+    if grep -qF "$bad" "$WORK/strings.txt"; then
+        echo "FAIL  forbidden string still present: $bad"
+        fail=1
+    else
+        echo "PASS  absent: $bad"
     fi
 done
 

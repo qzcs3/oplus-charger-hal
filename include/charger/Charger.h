@@ -168,6 +168,10 @@ public:
     ::ndk::ScopedAStatus getChgConfig(int arg0, const std::string& value1, int arg2, std::string* _out) override;
     ::ndk::ScopedAStatus setUsbEyeDiagram(int arg0, const std::string& value1, bool enable2, int* _out) override;
     ::ndk::ScopedAStatus getUsbCurrentEyeDiagram(int arg0, std::string* _out) override;
+    ::ndk::ScopedAStatus queryRgcpHboostInfo(std::string* _out) override;
+    ::ndk::ScopedAStatus setCV(int arg0, int arg1, std::string* _out) override;
+    ::ndk::ScopedAStatus getDeepSleepClustersSleepWake(std::string* _out) override;
+    ::ndk::ScopedAStatus getPowerbankInfo(const std::string& value0, int arg1, std::string* _out) override;
 
 private:
     std::unique_ptr<FastChargeDetector> mFastCharge;
