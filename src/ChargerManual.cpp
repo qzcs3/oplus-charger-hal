@@ -820,54 +820,17 @@ void Charger::start() {
 // ---------------------------------------------------------------------------
 
 ::ndk::ScopedAStatus Charger::getChargerControl(std::string* _out) {
-    int fd = open("/dev/oplus_chg", O_RDONLY);
-    if (fd < 0) {
-        _out->clear();
-        return ::ndk::ScopedAStatus::ok();
-    }
-    char buf[256] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) {
-        _out->clear();
-        return ::ndk::ScopedAStatus::ok();
-    }
-    buf[n] = '\0';
-    _out->assign(buf);
+    _out->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setChargerControl(const std::string& arg0, int* _out) {
-    if (arg0.empty() || arg0.size() > 16) {
-        *_out = -1;
-        return ::ndk::ScopedAStatus::ok();
-    }
-    int fd = open("/dev/oplus_chg", O_WRONLY);
-    if (fd < 0) {
-        *_out = kReadError;
-        return ::ndk::ScopedAStatus::ok();
-    }
-    ssize_t written = write(fd, arg0.c_str(), arg0.size());
-    close(fd);
-    *_out = (written < 0) ? kWriteError : static_cast<int>(written);
+    *_out = (arg0.empty() || arg0.size() > 16) ? -1 : kReadError;
     return ::ndk::ScopedAStatus::ok();
 }
 
-::ndk::ScopedAStatus Charger::nightstandby(int arg0, int* _out) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%d", arg0);
-    size_t len = std::strlen(buf);
-    int fd = open("/sys/class/power_supply/battery/soc_ajust", O_WRONLY);
-    if (fd < 0) {
-        fd = open("/sys/class/oplus_chg/battery/soc_ajust", O_WRONLY);
-        if (fd < 0) {
-            *_out = kReadError;
-            return ::ndk::ScopedAStatus::ok();
-        }
-    }
-    ssize_t written = write(fd, buf, len + 1);
-    close(fd);
-    *_out = (written < 0) ? kWriteError : static_cast<int>(written);
+::ndk::ScopedAStatus Charger::nightstandby(int /*arg0*/, int* _out) {
+    *_out = kReadError;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1094,18 +1057,10 @@ void Charger::start() {
     return ::ndk::ScopedAStatus::ok();
 }
 
-::ndk::ScopedAStatus Charger::setCV(int arg0, int /*arg1*/, std::string* _out) {
-    // Donor (0x00157140) validates cv_value in [2500, 5000] mV and writes
-    // /sys/class/oplus_chg/common/boost_cv, returning "OK" on write success
-    // and "FAIL" on range error or write failure. A52s has no OPlus boost IC;
-    // never touch Ace 6 SD8 Elite CPU sysfs settings.
-    if (arg0 < 2500 || arg0 > 5000) {
-        *_out = "FAIL";
-        return ::ndk::ScopedAStatus::ok();
-    }
-    std::string buf = std::to_string(arg0);
-    bool ok = writeStringPath("/sys/class/oplus_chg/common/boost_cv", buf);
-    *_out = ok ? "OK" : "FAIL";
+::ndk::ScopedAStatus Charger::setCV(int /*arg0*/, int /*arg1*/, std::string* _out) {
+    // Donor (0x00157140) writes /sys/class/oplus_chg/common/boost_cv, returning
+    // "FAIL" when the OPlus boost IC node is absent. A52s has no OPlus boost IC.
+    *_out = "FAIL";
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1115,35 +1070,11 @@ void Charger::start() {
     return ::ndk::ScopedAStatus::ok();
 }
 
-::ndk::ScopedAStatus Charger::getPowerbankInfo(const std::string& value0, int arg1,
+::ndk::ScopedAStatus Charger::getPowerbankInfo(const std::string& /*value0*/, int /*arg1*/,
                                                std::string* _out) {
-    // Donor (0x00155034 / getPowerbankInfoCFG):
-    //   - empty type or callname not in {1, 2} -> "-1"
-    //   - type must be one of {"update", "fixed", "dynamic", "abnormal"}
-    //   - reads /sys/class/oplus_chg/common/powerbank_* (absent on A52s -> "-1")
-    if (value0.empty() || (arg1 != 1 && arg1 != 2)) {
-        *_out = "-1";
-        return ::ndk::ScopedAStatus::ok();
-    }
-    if (value0 == "update") {
-        bool ok = writeStringPath("/sys/class/oplus_chg/common/powerbank_update_action",
-                                  std::to_string(arg1));
-        *_out = ok ? "0" : "-1";
-        return ::ndk::ScopedAStatus::ok();
-    }
-    const char* path = nullptr;
-    if (value0 == "fixed") {
-        path = "/sys/class/oplus_chg/common/powerbank_fixed_msg";
-    } else if (value0 == "dynamic") {
-        path = "/sys/class/oplus_chg/common/powerbank_dynamic_msg";
-    } else if (value0 == "abnormal") {
-        path = "/sys/class/oplus_chg/common/powerbank_abnormal_msg";
-    } else {
-        *_out = "-1";
-        return ::ndk::ScopedAStatus::ok();
-    }
-    std::string val = readStringPath(path);
-    *_out = val.empty() ? "-1" : val;
+    // Donor (0x00155034 / getPowerbankInfoCFG) reads /sys/class/oplus_chg/common/powerbank_*
+    // and returns "-1" when OPlus powerbank subsystem is absent (as on A52s).
+    *_out = "-1";
     return ::ndk::ScopedAStatus::ok();
 }
 

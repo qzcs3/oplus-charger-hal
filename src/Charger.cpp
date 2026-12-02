@@ -188,10 +188,14 @@ int readA52sCycleCount() {
     return 0;
 }
 
+int absentNodeWriteRc(const std::string& value) {
+    return (value.empty() || value.size() > 16) ? -1 : kReadError;
+}
+
 }  // namespace
 
 ::ndk::ScopedAStatus Charger::VolDividerIcWorkModeSet(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/da9313/work_mode", "/proc/oplus_charge_pump/work_mode", value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -211,16 +215,13 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getBattAuthenticate(int* _out) {
-    int val = readNodeInt("/sys/class/power_supply/battery/authenticate",
-                          "/sys/class/oplus_chg/battery/authenticate");
-    // Samsung A52s stock battery does not expose OPlus authenticate; default 1 (genuine).
-    *_out = (val == kReadError || val == kIoError) ? 1 : val;
+    // Samsung A52s stock battery does not expose OPlus authenticate; return 1 (genuine).
+    *_out = 1;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getBattPPSChgIng(int* _out) {
-    int val = readNodeInt("/sys/class/oplus_chg/battery/ppschg_ing",
-                          a52s::kBatteryDirectChargingStatus);
+    int val = readNodeIntSingle(a52s::kBatteryDirectChargingStatus);
     *_out = (clamp0(val) > 0) ? 1 : 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -236,13 +237,12 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getBattParamNoplug(std::string* _out) {
-    *_out = readNodeStrSingle("/proc/batt_param_noplug");
+    _out->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getBattShortIcOtpStatus(int* _out) {
-    *_out = clamp0(readNodeInt("/sys/class/power_supply/battery/short_ic_otp_status",
-                               "/sys/class/oplus_chg/battery/short_ic_otp_status"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -272,7 +272,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getChargerCriticalLog(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/proc/charger_critical_log"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -296,21 +296,17 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getChargerLog(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/proc/charger_log"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getDevinfoFastchg(std::string* _out) {
-    std::string s = readNodeStrSingle("/proc/devinfo/fastchg");
-    if (s.empty()) {
-        s = readNodeStrSingle(a52s::kBatteryChargerIcName);
-    }
-    *_out = s;
+    *_out = readNodeStrSingle(a52s::kBatteryChargerIcName);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getParallelChgMosTestResult(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/sys/class/oplus_chg/battery/parallel_chg_mos_test"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -339,7 +335,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getPsyBatteryHmac(int* _out) {
-    *_out = readNodeIntSingle("/proc/charger/hmac");
+    *_out = kReadError;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -374,14 +370,12 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getPsyBatteryShortFeature(int* _out) {
-    *_out = readNodeInt("/sys/class/power_supply/battery/short_c_hw_feature",
-                        "/sys/class/oplus_chg/battery/short_c_hw_feature");
+    *_out = kReadError;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getPsyBatteryShortStatus(int* _out) {
-    *_out = clamp0(readNodeInt("/sys/class/power_supply/battery/short_c_hw_status",
-                               "/sys/class/oplus_chg/battery/short_c_hw_status"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -426,21 +420,19 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getPsyPcPortOnline(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/sys/class/power_supply/pc_port/online"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getPsyQGVbatDeviation(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/proc/charger/qg_vbat_deviation"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getPsyTypeOrientation(int* _out) {
-    // Only read genuine Type-C CC orientation node; do not cross-wire to
-    // /sys/class/sec/ccic/state (which reports attach state, not CC1/CC2).
-    int val = readNodeInt("/sys/class/power_supply/usb/typec_cc_orientation",
-                          "/sys/class/oplus_chg/usb/typec_cc_orientation");
-    *_out = clamp0(val);
+    // A52s does not expose a Type-C CC1/CC2 orientation node (never cross-wire
+    // to /sys/class/sec/ccic/state, which reports attach state).
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -479,7 +471,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getQgVbatDeviation(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/proc/charger/qg_vbat_deviation"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -489,7 +481,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::getReserveSocDebug(std::string* _out) {
-    *_out = readNodeStrSingle("/proc/charger/reserve_soc_debug");
+    _out->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -587,7 +579,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::setChargeEMMode(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/power_supply/battery/em_mode", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -612,27 +604,27 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::setChargerCriticalLog(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/charger_critical_log", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setChargerCycle(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/charger_cycle", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setChargerFactoryModeTest(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/charger/charger_factorymode_test", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setChargerLog(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/charger_log", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setFastchgFwUpdate(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/fastchg_fw_update", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -666,7 +658,7 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::setReserveSocDebug(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/charger/reserve_soc_debug", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -690,101 +682,99 @@ int readA52sCycleCount() {
 }
 
 ::ndk::ScopedAStatus Charger::setTbattPwrOff(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/tbatt_pwroff", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setUsbPrimalType(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/power_supply/usb/primal_type",
-                      "/sys/class/oplus_chg/usb/primal_type", value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessChargePumpEn(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/charge_pump_en", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessFtmMode(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/ftm_mode", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessIconDelay(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/power_supply/wireless/icon_delay",
-                      "/sys/class/oplus_chg/wireless/icon_delay", value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessIdtAdcTest(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/idt_adc_test", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessPenSoc(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_wireless/pencil/rx_soc", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessRXEnable(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/enable_rx", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessTXEnable(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/enable_tx", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setWirelessUserSleepMode(const std::string& value0, int* _out) {
-    *_out = writeNode("/proc/wireless/user_sleep_mode", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getChgOlcConfig(std::string* _out) {
-    *_out = readNodeStrSingle("/sys/class/oplus_chg/common/chg_olc_config");
+    _out->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setChgOlcConfig(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/common/chg_olc_config", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setSuperEnduranceStatus(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/common/super_endurance_mode_status", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setSuperEnduranceCount(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/common/super_endurance_mode_count", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setBobStatus(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/common/bob_status", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setPsySlowChgEn(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/battery/slow_chg_en", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getCpVbatDeviation(int* _out) {
-    *_out = clamp0(readNodeIntSingle("/proc/charger/cp_vbat_deviation"));
+    *_out = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::setBatteryLogPush(const std::string& value0, int* _out) {
-    *_out = writeNode("/sys/class/oplus_chg/common/battlog_push_config", nullptr, value0);
+    *_out = absentNodeWriteRc(value0);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Charger::getPsyBatterySN(std::string* _out) {
     // A52s does not expose an ASCII battery serial number node (batt_battery_id
     // is an integer ADC type id "0", not a serial number). Return "" cleanly.
-    *_out = readNodeStrSingle("/sys/class/oplus_chg/battery/battery_sn");
+    _out->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 

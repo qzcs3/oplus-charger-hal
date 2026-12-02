@@ -418,55 +418,19 @@ impl Charger {
     }
 
     pub(crate) fn txn_getChargerControl(&self) -> String {
-        use std::io::Read;
-        let mut file = match std::fs::File::open("/dev/oplus_chg") {
-            Ok(f) => f,
-            Err(_) => return String::new(),
-        };
-        let mut buf = [0u8; 256];
-        let n = match file.read(&mut buf[..255]) {
-            Ok(n) => n,
-            Err(_) => return String::new(),
-        };
-        String::from_utf8_lossy(&buf[..n.min(255)]).into_owned()
+        String::new()
     }
 
     pub(crate) fn txn_setChargerControl(&self, a0: &str) -> i32 {
         if a0.is_empty() || a0.len() > 16 {
-            return -1;
-        }
-        use std::io::Write;
-        let mut file = match std::fs::OpenOptions::new().write(true).open("/dev/oplus_chg") {
-            Ok(f) => f,
-            Err(_) => return constants::K_READ_ERROR,
-        };
-        match file.write(a0.as_bytes()) {
-            Ok(n) => n as i32,
-            Err(_) => constants::K_WRITE_ERROR,
+            -1
+        } else {
+            constants::K_READ_ERROR
         }
     }
 
-    pub(crate) fn txn_nightstandby(&self, a0: i32) -> i32 {
-        let payload = format!("{a0}\0");
-        let opened = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/sys/class/power_supply/battery/soc_ajust")
-            .ok()
-            .or_else(|| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open("/sys/class/oplus_chg/battery/soc_ajust")
-                    .ok()
-            });
-        use std::io::Write;
-        let mut file = match opened {
-            Some(f) => f,
-            None => return constants::K_READ_ERROR,
-        };
-        match file.write(payload.as_bytes()) {
-            Ok(n) => n as i32,
-            Err(_) => constants::K_WRITE_ERROR,
-        }
+    pub(crate) fn txn_nightstandby(&self, _a0: i32) -> i32 {
+        constants::K_READ_ERROR
     }
 
     fn build_update_json(&self) -> String {
@@ -608,40 +572,16 @@ impl Charger {
         out
     }
 
-    pub(crate) fn txn_setCV(&self, cv_value: i32, _flag: i32) -> String {
-        if !(2500..=5000).contains(&cv_value) {
-            return "FAIL".to_string();
-        }
-        if Self::write_string_path("/sys/class/oplus_chg/common/boost_cv", &cv_value.to_string()) {
-            "OK".to_string()
-        } else {
-            "FAIL".to_string()
-        }
+    pub(crate) fn txn_setCV(&self, _cv_value: i32, _flag: i32) -> String {
+        "FAIL".to_string()
     }
 
     pub(crate) fn txn_getDeepSleepClustersSleepWake(&self) -> String {
         String::new()
     }
 
-    pub(crate) fn txn_getPowerbankInfo(&self, msg_type: &str, callname: i32) -> String {
-        if msg_type.is_empty() || (callname != 1 && callname != 2) {
-            return "-1".to_string();
-        }
-        if msg_type == "update" {
-            let ok = Self::write_string_path(
-                "/sys/class/oplus_chg/common/powerbank_update_action",
-                &callname.to_string(),
-            );
-            return if ok { "0" } else { "-1" }.to_string();
-        }
-        let path = match msg_type {
-            "fixed" => "/sys/class/oplus_chg/common/powerbank_fixed_msg",
-            "dynamic" => "/sys/class/oplus_chg/common/powerbank_dynamic_msg",
-            "abnormal" => "/sys/class/oplus_chg/common/powerbank_abnormal_msg",
-            _ => return "-1".to_string(),
-        };
-        let val = Self::read_string_path(path);
-        if val.is_empty() { "-1".to_string() } else { val }
+    pub(crate) fn txn_getPowerbankInfo(&self, _msg_type: &str, _callname: i32) -> String {
+        "-1".to_string()
     }
 
     // --- test kit ---------------------------------------------------------

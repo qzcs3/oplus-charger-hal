@@ -4,12 +4,19 @@
 #![allow(unused_variables)]
 
 use crate::charger::Charger;
-use crate::constants::a52s;
+use crate::constants::{self, a52s};
 use crate::nodes::{
-    clamp0, is_error, parse_strict_i32, read_int_pair_probed, read_int_probed, read_node_int,
-    read_node_int_single, read_node_str, read_node_str_single, read_voter_value, write_node,
-    write_node_probed,
+    clamp0, is_error, parse_strict_i32, read_node_int_single, read_node_str, read_node_str_single,
+    read_voter_value, write_node,
 };
+
+fn absent_node_write_rc(value: &str) -> i32 {
+    if value.is_empty() || value.len() > 16 {
+        -1
+    } else {
+        constants::K_READ_ERROR
+    }
+}
 
 fn read_a52s_cycle_count() -> i32 {
     let cc = read_node_int_single(a52s::BATTERY_CYCLE);
@@ -25,11 +32,7 @@ fn read_a52s_cycle_count() -> i32 {
 
 impl Charger {
     pub fn VolDividerIcWorkModeSet(&self, a0: &str) -> i32 {
-        write_node_probed(
-            "/proc/da9313/work_mode",
-            Some("/proc/oplus_charge_pump/work_mode"),
-            a0,
-        )
+        absent_node_write_rc(a0)
     }
 
     pub fn getAcType(&self) -> i32 {
@@ -44,30 +47,20 @@ impl Charger {
     }
 
     pub fn getBattAuthenticate(&self) -> i32 {
-        let v = read_int_pair_probed(
-            "/sys/class/power_supply/battery/authenticate",
-            Some("/sys/class/oplus_chg/battery/authenticate"),
-        );
-        if is_error(v) { 1 } else { v }
+        1
     }
 
     pub fn getBattPPSChgIng(&self) -> i32 {
-        let v = read_node_int(
-            "/sys/class/oplus_chg/battery/ppschg_ing",
-            Some(a52s::BATTERY_DIRECT_CHARGING_STATUS),
-        );
+        let v = read_node_int_single(a52s::BATTERY_DIRECT_CHARGING_STATUS);
         i32::from(clamp0(v) > 0)
     }
 
     pub fn getBattParamNoplug(&self) -> String {
-        read_node_str_single("/proc/batt_param_noplug")
+        String::new()
     }
 
     pub fn getBattShortIcOtpStatus(&self) -> i32 {
-        clamp0(read_node_int(
-            "/sys/class/power_supply/battery/short_ic_otp_status",
-            Some("/sys/class/oplus_chg/battery/short_ic_otp_status"),
-        ))
+        0
     }
 
     pub fn getBattSubCurrent(&self) -> i32 {
@@ -88,26 +81,19 @@ impl Charger {
     }
 
     pub fn getChargerCriticalLog(&self) -> i32 {
-        clamp0(read_node_int_single("/proc/charger_critical_log"))
+        0
     }
 
     pub fn getChargerLog(&self) -> i32 {
-        clamp0(read_node_int_single("/proc/charger_log"))
+        0
     }
 
     pub fn getDevinfoFastchg(&self) -> String {
-        let s = read_node_str_single("/proc/devinfo/fastchg");
-        if s.is_empty() {
-            read_node_str_single(a52s::BATTERY_CHARGER_IC_NAME)
-        } else {
-            s
-        }
+        read_node_str_single(a52s::BATTERY_CHARGER_IC_NAME)
     }
 
     pub fn getParallelChgMosTestResult(&self) -> i32 {
-        clamp0(read_node_int_single(
-            "/sys/class/oplus_chg/battery/parallel_chg_mos_test",
-        ))
+        0
     }
 
     pub fn getPsyAcOnline(&self) -> i32 {
@@ -123,7 +109,7 @@ impl Charger {
     }
 
     pub fn getPsyBatteryHmac(&self) -> i32 {
-        read_int_probed("/proc/charger/hmac")
+        constants::K_READ_ERROR
     }
 
     pub fn getPsyBatteryLevel(&self) -> i32 {
@@ -143,17 +129,11 @@ impl Charger {
     }
 
     pub fn getPsyBatteryShortFeature(&self) -> i32 {
-        read_node_int(
-            "/sys/class/power_supply/battery/short_c_hw_feature",
-            Some("/sys/class/oplus_chg/battery/short_c_hw_feature"),
-        )
+        constants::K_READ_ERROR
     }
 
     pub fn getPsyBatteryShortStatus(&self) -> i32 {
-        clamp0(read_node_int(
-            "/sys/class/power_supply/battery/short_c_hw_status",
-            Some("/sys/class/oplus_chg/battery/short_c_hw_status"),
-        ))
+        0
     }
 
     pub fn getPsyBatteryStatus(&self) -> String {
@@ -180,18 +160,15 @@ impl Charger {
     }
 
     pub fn getPsyPcPortOnline(&self) -> i32 {
-        clamp0(read_node_int_single("/sys/class/power_supply/pc_port/online"))
+        0
     }
 
     pub fn getPsyQGVbatDeviation(&self) -> i32 {
-        clamp0(read_node_int_single("/proc/charger/qg_vbat_deviation"))
+        0
     }
 
     pub fn getPsyTypeOrientation(&self) -> i32 {
-        clamp0(read_node_int(
-            "/sys/class/power_supply/usb/typec_cc_orientation",
-            Some("/sys/class/oplus_chg/usb/typec_cc_orientation"),
-        ))
+        0
     }
 
     pub fn getPsyWirelessRX(&self) -> String {
@@ -211,7 +188,7 @@ impl Charger {
     }
 
     pub fn getQgVbatDeviation(&self) -> i32 {
-        clamp0(read_node_int_single("/proc/charger/qg_vbat_deviation"))
+        0
     }
 
     pub fn getQuickModeGain(&self) -> String {
@@ -219,7 +196,7 @@ impl Charger {
     }
 
     pub fn getReserveSocDebug(&self) -> String {
-        read_node_str_single("/proc/charger/reserve_soc_debug")
+        String::new()
     }
 
     pub fn getUsbInputCurrentNow(&self) -> i32 {
@@ -297,7 +274,7 @@ impl Charger {
     }
 
     pub fn setChargeEMMode(&self, a0: &str) -> i32 {
-        write_node("/sys/class/power_supply/battery/em_mode", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setChargerCoolDown(&self, a0: &str) -> i32 {
@@ -316,27 +293,27 @@ impl Charger {
     }
 
     pub fn setChargerCriticalLog(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/charger_critical_log", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setChargerCycle(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/charger_cycle", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setChargerFactoryModeTest(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/charger/charger_factorymode_test", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setChargerLog(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/charger_log", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setFastchgFwUpdate(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/fastchg_fw_update", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setReserveSocDebug(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/charger/reserve_soc_debug", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setShipMode(&self, a0: &str) -> i32 {
@@ -366,91 +343,75 @@ impl Charger {
     }
 
     pub fn setTbattPwrOff(&self, a0: &str) -> i32 {
-        write_node_probed("/proc/tbatt_pwroff", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setUsbPrimalType(&self, a0: &str) -> i32 {
-        write_node(
-            "/sys/class/power_supply/usb/primal_type",
-            Some("/sys/class/oplus_chg/usb/primal_type"),
-            a0,
-        )
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessChargePumpEn(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/charge_pump_en", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessFtmMode(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/ftm_mode", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessIconDelay(&self, a0: &str) -> i32 {
-        write_node(
-            "/sys/class/power_supply/wireless/icon_delay",
-            Some("/sys/class/oplus_chg/wireless/icon_delay"),
-            a0,
-        )
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessIdtAdcTest(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/idt_adc_test", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessPenSoc(&self, a0: &str) -> i32 {
-        write_node("/sys/class/oplus_wireless/pencil/rx_soc", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessRXEnable(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/enable_rx", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessTXEnable(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/enable_tx", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setWirelessUserSleepMode(&self, a0: &str) -> i32 {
-        write_node("/proc/wireless/user_sleep_mode", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn getChgOlcConfig(&self) -> String {
-        read_node_str_single("/sys/class/oplus_chg/common/chg_olc_config")
+        String::new()
     }
 
     pub fn setChgOlcConfig(&self, a0: &str) -> i32 {
-        write_node_probed("/sys/class/oplus_chg/common/chg_olc_config", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setSuperEnduranceStatus(&self, a0: &str) -> i32 {
-        write_node_probed(
-            "/sys/class/oplus_chg/common/super_endurance_mode_status",
-            None,
-            a0,
-        )
+        absent_node_write_rc(a0)
     }
 
     pub fn setSuperEnduranceCount(&self, a0: &str) -> i32 {
-        write_node_probed(
-            "/sys/class/oplus_chg/common/super_endurance_mode_count",
-            None,
-            a0,
-        )
+        absent_node_write_rc(a0)
     }
 
     pub fn setBobStatus(&self, a0: &str) -> i32 {
-        write_node_probed("/sys/class/oplus_chg/common/bob_status", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn setPsySlowChgEn(&self, a0: &str) -> i32 {
-        write_node_probed("/sys/class/oplus_chg/battery/slow_chg_en", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn getCpVbatDeviation(&self) -> i32 {
-        clamp0(read_node_int_single("/proc/charger/cp_vbat_deviation"))
+        0
     }
 
     pub fn setBatteryLogPush(&self, a0: &str) -> i32 {
-        write_node_probed("/sys/class/oplus_chg/common/battlog_push_config", None, a0)
+        absent_node_write_rc(a0)
     }
 
     pub fn getChargingModeInGsmCall(&self) -> i32 {
@@ -466,7 +427,7 @@ impl Charger {
     }
 
     pub fn getPsyBatterySN(&self) -> String {
-        read_node_str_single("/sys/class/oplus_chg/battery/battery_sn")
+        String::new()
     }
 
     pub fn getBattGaugeInfo(&self) -> String {

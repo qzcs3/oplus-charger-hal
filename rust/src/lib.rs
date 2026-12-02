@@ -10,8 +10,6 @@ pub mod binder;
 pub mod bypass;
 pub mod charger;
 pub mod constants;
-pub mod decimal;
-pub mod detection;
 pub mod fastcharge;
 pub mod json_config;
 pub mod log;
